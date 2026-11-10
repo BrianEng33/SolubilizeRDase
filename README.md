@@ -1,10 +1,16 @@
-# Solubilizer
+# Details
 This project has the goal of solubilizing proteins through iterative mutation, guided by protein language models.
 
-# Theory
+## Theory
 Deep learning and protein language models are able to capture the language of protein sequences, as well as the rules of sequence-structure relationships. For these models, training sets of protein sequence data (essentially multiple sequence alignments) may intentionally reflect certain underlying protein properties. For instance a model trained on only soluble proteins can predict/infer about which protein sequences fold into soluble proteins. We are interested in these types of models for this project.
 
 Multiobjective optimization algorithms can use sequence-based models to score mutant protein sequences and allow for iterative, solubility-focused optimization of input protein sequence(s).
+
+## Notes
+All sequence data is kept local and not sent to servers. 
+Model weights are kept locally. 
+Main script designed to work with Della computing. 
+https://researchcomputing.princeton.edu/systems/della#GPU-Jobs
 
 # Methodology 
 
