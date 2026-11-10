@@ -1,13 +1,651 @@
-#import pymoo # multiobjective optimization = moooo
+from __future__ import annotations
 
-#mport numpy as np
+import argparse
+import csv
+import math
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Iterable
+
+import numpy as np
+
+try:
+    from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
+except ImportError as exc:
+    raise SystemExit("Install pymoo in soluble_env1: python -m pip install pymoo") from exc
 
 
-def ESM3Score(sequence, structure):
-    protein = ESMProtein(sequence=sequence, )
-    protein_tensor = client.encode(protein)
-    if isinstance(protein_tensor, ESMProteinError):
-        raise protein_tensor
-    return client.logits(protein_tensor, LogitsConfig(sequence=True))
+AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
+PROJECT_ROOT = Path(__file__).resolve().parent
+MODEL_ROOT = PROJECT_ROOT / "models"
+
+
+@dataclass(frozen=True)
+class Candidate:
+    sequence: str
+    identifier: str
+
+
+def parse_sequence(value: str) -> tuple[str, str]:
+    path = Path(value).expanduser()
+    try:
+        is_file = path.is_file()
+    except OSError:
+        is_file = False
+    if is_file:
+        records: list[tuple[str, str]] = []
+        identifier = ""
+        pieces: list[str] = []
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith(">"):
+                    if identifier:
+                        records.append((identifier, "".join(pieces)))
+                    identifier = line[1:].split()[0]
+                    pieces = []
+                else:
+                    pieces.append(line)
+        if identifier:
+            records.append((identifier, "".join(pieces)))
+        if len(records) != 1:
+            raise ValueError("The input FASTA must contain exactly one protein record.")
+        identifier, sequence = records[0]
+    elif value.startswith(">") and "\n" in value:
+        header, sequence = value[1:].split("\n", 1)
+        identifier = header.strip().split()[0]
+        sequence = "".join(sequence.split())
+    elif ":" in value:
+        identifier, sequence = value.split(":", 1)
+    elif " " in value.strip():
+        identifier, sequence = value.strip().split(None, 1)
+    else:
+        identifier, sequence = "protein", value
+
+    sequence = re.sub(r"\s+", "", sequence).upper()
+    if not identifier or not sequence:
+        raise ValueError("Both a protein identifier and a non-empty sequence are required.")
+    invalid = sorted(set(sequence) - set(AMINO_ACIDS))
+    if invalid:
+        raise ValueError(f"Unsupported amino acid symbols: {', '.join(invalid)}")
+    return identifier, sequence
+
+
+def candidate_id(identifier: str, wildtype: str, sequence: str) -> str:
+    mutations = [
+        f"{old}{index + 1}{new}"
+        for index, (old, new) in enumerate(zip(wildtype, sequence))
+        if old != new
+    ]
+    return identifier if not mutations else f"{identifier}-{'-'.join(mutations)}"
+
+
+def parse_fixed_residues(value: str, length: int) -> set[int]:
+    if not value.strip():
+        return set()
+    try:
+        residues = {int(part) - 1 for part in re.split(r"[,\s]+", value.strip()) if part}
+    except ValueError as exc:
+        raise ValueError("Fixed residues must be comma- or space-separated 1-based indices.") from exc
+    if any(index < 0 or index >= length for index in residues):
+        raise ValueError(f"Fixed residue indices must be between 1 and {length}.")
+    return residues
+
+
+def objective_tuple(scores: tuple[float, float, float]) -> tuple[float, float, float]:
+    soluble_probability, esm_nll, janus_ddg = scores
+    return -soluble_probability, esm_nll, -janus_ddg
+
+
+def pareto_ranks_and_crowding(
+    candidates: list[Candidate], scores: dict[str, tuple[float, float, float]]
+) -> tuple[dict[str, int], dict[str, float]]:
+    objectives = np.asarray([objective_tuple(scores[item.sequence]) for item in candidates])
+    fronts = NonDominatedSorting().do(objectives)
+    ranks: dict[str, int] = {}
+    crowding: dict[str, float] = {}
+    for rank, front in enumerate(fronts):
+        for item_index in front:
+            ranks[candidates[int(item_index)].sequence] = rank
+        if len(front) <= 2:
+            for item_index in front:
+                crowding[candidates[int(item_index)].sequence] = math.inf
+            continue
+        distances = np.zeros(len(front), dtype=float)
+        front_values = objectives[front]
+        for objective_index in range(objectives.shape[1]):
+            order = np.argsort(front_values[:, objective_index])
+            distances[order[0]] = math.inf
+            distances[order[-1]] = math.inf
+            span = front_values[order[-1], objective_index] - front_values[order[0], objective_index]
+            if span == 0:
+                continue
+            for position in range(1, len(order) - 1):
+                distances[order[position]] += (
+                    front_values[order[position + 1], objective_index]
+                    - front_values[order[position - 1], objective_index]
+                ) / span
+        for local_index, item_index in enumerate(front):
+            crowding[candidates[int(item_index)].sequence] = float(distances[local_index])
+    return ranks, crowding
+
+
+def _tournament(
+    parents: list[Candidate], ranks: dict[str, int], crowding: dict[str, float], rng: random.Random
+) -> Candidate:
+    first, second = rng.sample(parents, 2)
+    first_key = (ranks[first.sequence], -crowding[first.sequence], first.identifier)
+    second_key = (ranks[second.sequence], -crowding[second.sequence], second.identifier)
+    return first if first_key <= second_key else second
+
+
+def _crossover(
+    first: Candidate,
+    second: Candidate,
+    wildtype: str,
+    fixed: set[int],
+    identifier: str,
+    rng: random.Random,
+) -> Candidate:
+    if len(wildtype) < 2:
+        return Candidate(wildtype, identifier)
+    cut = rng.randrange(1, len(wildtype))
+    sequence = list(first.sequence[:cut] + second.sequence[cut:])
+    for index in fixed:
+        sequence[index] = wildtype[index]
+    result = "".join(sequence)
+    return Candidate(result, candidate_id(identifier, wildtype, result))
+
+
+def _mutants(
+    candidate: Candidate,
+    wildtype: str,
+    mutable_positions: list[int],
+    identifier: str,
+    rng: random.Random,
+) -> Iterable[Candidate]:
+    if not mutable_positions:
+        return
+    position = rng.choice(mutable_positions)
+    for amino_acid in AMINO_ACIDS:
+        if amino_acid == candidate.sequence[position]:
+            continue
+        sequence = candidate.sequence[:position] + amino_acid + candidate.sequence[position + 1 :]
+        yield Candidate(sequence, candidate_id(identifier, wildtype, sequence))
+
+
+def _read_history(path: Path) -> dict[str, tuple[float, float, float]]:
+    cache: dict[str, tuple[float, float, float]] = {}
+    if not path.is_file():
+        return cache
+    with path.open(newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            try:
+                cache[row["Sequence"]] = (
+                    float(row["DeepSolNet"]),
+                    float(row["ESM3_NLL"]),
+                    float(row["JanusDDG"]),
+                )
+            except (KeyError, ValueError):
+                continue
+    return cache
+
+
+def _write_history(
+    path: Path,
+    identifier: str,
+    wildtype: str,
+    scores: dict[str, tuple[float, float, float]],
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["ID", "Sequence", "DeepSolNet", "ESM3_NLL", "JanusDDG"])
+        for sequence in sorted(scores):
+            writer.writerow([candidate_id(identifier, wildtype, sequence), sequence, *scores[sequence]])
+
+
+def _survivors(
+    pool: list[Candidate],
+    scores: dict[str, tuple[float, float, float]],
+    wildtype: str,
+    population_cap: int,
+    elite_count: int,
+    rng: random.Random,
+) -> list[Candidate]:
+    ranks, crowding = pareto_ranks_and_crowding(pool, scores)
+    ordered = sorted(
+        pool,
+        key=lambda item: (
+            ranks[item.sequence],
+            -crowding[item.sequence],
+            sum(a != b for a, b in zip(wildtype, item.sequence)),
+            item.identifier,
+        ),
+    )
+    if len(ordered) <= population_cap:
+        return ordered
+    elite = ordered[:elite_count]
+    remainder = ordered[elite_count:]
+    random_count = min(population_cap - len(elite), len(remainder))
+    return elite + rng.sample(remainder, random_count)
+
+
+def run_optimization(
+    identifier: str,
+    wildtype: str,
+    fixed_positions: set[int],
+    rounds: int,
+    score_many: Callable[[list[str]], dict[str, tuple[float, float, float]]],
+    history_path: Path,
+    seed: int = 0,
+    population_cap: int = 150,
+    elite_count: int = 100,
+) -> tuple[list[Candidate], dict[str, tuple[float, float, float]]]:
+    rng = random.Random(seed)
+    mutable_positions = [index for index in range(len(wildtype)) if index not in fixed_positions]
+    if not mutable_positions:
+        raise ValueError("At least one residue must be mutable.")
+
+    cache = _read_history(history_path)
+    population = [Candidate(wildtype, identifier)]
+    for round_index in range(rounds):
+        parents = list(population)
+        pool_by_sequence = {item.sequence: item for item in parents}
+
+        if len(parents) > 1:
+            ranks, crowding = pareto_ranks_and_crowding(parents, cache)
+            for _ in range(len(parents)):
+                first = _tournament(parents, ranks, crowding, rng)
+                second = _tournament(parents, ranks, crowding, rng)
+                child = _crossover(first, second, wildtype, fixed_positions, identifier, rng)
+                pool_by_sequence.setdefault(child.sequence, child)
+
+        for item in list(pool_by_sequence.values()):
+            for mutant in _mutants(item, wildtype, mutable_positions, identifier, rng):
+                pool_by_sequence.setdefault(mutant.sequence, mutant)
+
+        missing = [sequence for sequence in pool_by_sequence if sequence not in cache]
+        if missing:
+            cache.update(score_many(missing))
+        unscored = set(pool_by_sequence) - set(cache)
+        if unscored:
+            raise RuntimeError(f"Scorers did not return scores for {len(unscored)} sequences.")
+
+        population = _survivors(
+            list(pool_by_sequence.values()), cache, wildtype, population_cap, elite_count, rng
+        )
+        _write_history(history_path, identifier, wildtype, cache)
+        print(
+            f"Round {round_index + 1}/{rounds}: "
+            f"scored {len(missing)} new sequences; population {len(population)}"
+        )
+
+    return population, cache
+
+
+def _device(cpu_only: bool):
+    import torch
+
+    if cpu_only:
+        return torch.device("cpu")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def load_structure_protein(structure_path: Path, chain_id: str):
+    from esm.sdk.api import ESMProtein
+
+    if structure_path.suffix.lower() not in {".cif", ".mmcif"}:
+        return ESMProtein.from_pdb(str(structure_path), chain_id=chain_id)
+
+    from biotite.structure.io import pdbx
+    from esm.utils.structure.protein_chain import ProteinChain
+
+    atom_array = pdbx.get_structure(
+        pdbx.CIFFile.read(str(structure_path)),
+        model=1,
+        extra_fields=["b_factor"],
+        use_author_fields=True,
+    )
+    selected_chain = atom_array.chain_id[0] if chain_id == "detect" else chain_id
+    atom_array = atom_array[atom_array.chain_id == selected_chain]
+    if len(atom_array) == 0:
+        raise ValueError(f"Chain {selected_chain!r} was not found in {structure_path}.")
+    protein_chain = ProteinChain.from_atomarray(atom_array, id=structure_path.stem)
+    return ESMProtein.from_protein_chain(protein_chain)
+
+
+class DeepSolNetScorer:
+    def __init__(self, device):
+        import torch
+        from esm.models.esmc import ESMC
+        from esm.sdk.api import ESMProtein, LogitsConfig
+
+        self.torch = torch
+        self.ESMProtein = ESMProtein
+        self.LogitsConfig = LogitsConfig
+        self.device = device
+        root = MODEL_ROOT / "DeepSolNet"
+        checkpoint = root / "data/models/solubility_model.pth"
+        pointer = checkpoint.open("rb").read(64) if checkpoint.is_file() else b""
+        if not checkpoint.is_file() or pointer.startswith(b"version https://git-lfs"):
+            raise FileNotFoundError(
+                f"DeepSolNet classifier weights are missing or are an LFS pointer: {checkpoint}"
+            )
+        sys.path.insert(0, str(root))
+        try:
+            from models import DeepSolNet
+        except ImportError as exc:
+            raise RuntimeError("DeepSolNet source is missing under models/DeepSolNet.") from exc
+        self.classifier = DeepSolNet(960, 256, 2, 2, 0.3)
+        state = torch.load(checkpoint, map_location=device, weights_only=True)
+        self.classifier.load_state_dict(state)
+        self.classifier.to(device).eval()
+        self.embedding_model = ESMC.from_pretrained(
+            "esmc_300m", device=device, use_flash_attn=False
+        ).eval()
+
+    def score_many(self, sequences: list[str]) -> list[float]:
+        predictions = []
+        with self.torch.inference_mode():
+            for sequence in sequences:
+                protein = self.ESMProtein(sequence=sequence)
+                encoded = self.embedding_model.encode(protein)
+                result = self.embedding_model.logits(
+                    encoded, self.LogitsConfig(sequence=True, return_embeddings=True)
+                )
+                logits = self.classifier(result.embeddings.to(self.device).float())
+                predictions.append(float(self.torch.softmax(logits, dim=-1)[0, 1].cpu()))
+        return predictions
+
+
+class ESM3Scorer:
+    def __init__(self, structure_path: Path, wildtype: str, chain_id: str, device):
+        import torch
+        import esm.pretrained as esm_pretrained
+        import esm.utils.constants.esm3 as esm3_constants
+        from esm.models.esm3 import ESM3
+        from esm.sdk.api import ESMProtein, LogitsConfig
+        from huggingface_hub import snapshot_download
+
+        self.torch = torch
+        self.ESMProtein = ESMProtein
+        self.LogitsConfig = LogitsConfig
+        self.wildtype = wildtype
+        if device.type == "mps":
+            device = torch.device("cpu")
+        self.device = device
+        self.root = MODEL_ROOT / "esm3-sm-open-v1"
+        expected = [
+            "data/weights/esm3_sm_open_v1.pth",
+            "data/weights/esm3_structure_encoder_v0.pth",
+        ]
+        if not all((self.root / item).is_file() for item in expected):
+            snapshot_download(
+                repo_id="biohub/esm3-sm-open-v1",
+                local_dir=self.root,
+                allow_patterns=expected,
+            )
+        structure = load_structure_protein(structure_path, chain_id)
+        if structure.sequence is None or len(structure.sequence) != len(wildtype):
+            raise ValueError(
+                "The selected structure chain and input sequence must have the same residue count."
+            )
+        if structure.sequence.replace("X", "") != wildtype.replace("X", ""):
+            raise ValueError("The selected structure chain sequence does not match the FASTA sequence.")
+        self.coordinates = structure.coordinates
+
+        original_data_root = esm_pretrained.data_root
+        original_constants_data_root = esm3_constants.data_root
+        esm_pretrained.data_root = lambda _model: self.root
+        esm3_constants.data_root = lambda _model: self.root
+        try:
+            self.model = ESM3.from_pretrained("esm3_sm_open_v1", device=device).eval()
+            if device.type == "cpu":
+                self.model = self.model.float()
+            self.model.get_structure_encoder()
+        finally:
+            esm_pretrained.data_root = original_data_root
+            esm3_constants.data_root = original_constants_data_root
+
+        structure_prompt = ESMProtein(sequence=wildtype, coordinates=self.coordinates)
+        encoded_structure = self.model.encode(structure_prompt)
+        secondary_logits = self.model.logits(
+            encoded_structure, LogitsConfig(secondary_structure=True)
+        ).logits.secondary_structure
+        secondary_tokens = secondary_logits[0].argmax(dim=-1)[1:-1]
+        self.secondary_structure = self.model.tokenizers.secondary_structure.decode(
+            secondary_tokens
+        )
+        if len(self.secondary_structure) != len(wildtype):
+            raise RuntimeError("ESM3 secondary-structure output has an unexpected length.")
+
+    def score_many(self, sequences: list[str]) -> list[float]:
+        scores: list[float] = []
+        tokenizers = self.model.tokenizers
+        with self.torch.inference_mode():
+            for sequence in sequences:
+                changed = [index for index, pair in enumerate(zip(self.wildtype, sequence)) if pair[0] != pair[1]]
+                if not changed:
+                    scores.append(0.0)
+                    continue
+                masked = list(sequence)
+                for index in changed:
+                    masked[index] = "_"
+                protein = self.ESMProtein(
+                    sequence="".join(masked),
+                    coordinates=self.coordinates,
+                    secondary_structure=self.secondary_structure,
+                )
+                encoded = self.model.encode(protein)
+                output = self.model.logits(encoded, self.LogitsConfig(sequence=True))
+                log_probs = self.torch.log_softmax(output.logits.sequence[0], dim=-1)
+                score = 0.0
+                for index in changed:
+                    token = tokenizers.sequence.encode(
+                        sequence[index], add_special_tokens=False
+                    )[0]
+                    score -= float(log_probs[index + 1, token].cpu())
+                scores.append(score)
+        return scores
+
+
+class JanusDDGScorer:
+    def __init__(self, wildtype: str, immdir: Path, cpu_only: bool = False):
+        self.wildtype = wildtype
+        self.immdir = immdir
+        self.cpu_only = cpu_only
+        self.source = MODEL_ROOT / "JanusDDG"
+        if not (self.source / "models/JanusDDG_fine_tuned.pth").is_file():
+            raise FileNotFoundError("JanusDDG checkpoint is missing under models/JanusDDG/models.")
+        if not (self.source / "vendor/esm").is_dir():
+            raise RuntimeError(
+                "JanusDDG needs isolated Fair-ESM imports. Install it with "
+                "python -m pip install --target models/JanusDDG/vendor --no-deps fair-esm==2.0.0."
+            )
+
+    def score_many(self, sequences: list[str]) -> list[float]:
+        indexed_rows = []
+        result_positions = []
+        for index, sequence in enumerate(sequences):
+            changes = [
+                f"{old}{position + 1}{new}"
+                for position, (old, new) in enumerate(zip(self.wildtype, sequence))
+                if old != new
+            ]
+            if changes:
+                identifier = f"variant_{index}"
+                indexed_rows.append((identifier, self.wildtype, "_".join(changes)))
+                result_positions.append((index, identifier))
+        if not indexed_rows:
+            return [0.0] * len(sequences)
+
+        self.immdir.mkdir(parents=True, exist_ok=True)
+        input_path = self.immdir / "janusddg_input.csv"
+        with input_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["ID", "Sequence", "MTS"])
+            writer.writerows(indexed_rows)
+        output_path = self.immdir / "janusddg_output"
+        output_path.mkdir(parents=True, exist_ok=True)
+        env = dict(__import__("os").environ)
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(self.source / "vendor"), str(self.source / "src"), env.get("PYTHONPATH", "")]
+        )
+        env["TORCH_HOME"] = str(self.source / "torch_cache")
+        env["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
+        script = "\n".join(
+            [
+                "import esm, torch",
+                "from model import Cross_Attention_DDG, apply_masked_pooling, SinusoidalPositionalEncoding, TransformerRegression",
+                "from utils import load_model, process_and_predict, save_results",
+                f"device = torch.device('cpu' if {self.cpu_only!r} else ('cuda' if torch.cuda.is_available() else 'cpu'))",
+                "model_esm, alphabet = esm.pretrained.esm2_t33_650M_UR50D()",
+                "model_esm = model_esm.to(device).eval()",
+                "batch_converter = alphabet.get_batch_converter()",
+                "model = load_model('JanusDDG_fine_tuned.pth', device)",
+                f"predictions, _ = process_and_predict({str(input_path)!r}, model, model_esm, batch_converter, device)",
+                f"save_results({str(input_path)!r}, predictions, results_dir={str(output_path)!r})",
+            ]
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=self.source,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if completed.returncode:
+            raise RuntimeError(f"JanusDDG inference failed:\n{completed.stderr[-4000:]}")
+        result_path = output_path / f"Result_{input_path.name}"
+        if not result_path.is_file():
+            raise RuntimeError(f"JanusDDG did not create its expected output: {result_path}")
+        predictions: dict[str, float] = {}
+        with result_path.open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                predictions[row["ID"]] = float(row["DDG_JanusDDG"])
+        result = [0.0] * len(sequences)
+        for index, identifier in result_positions:
+            result[index] = predictions[identifier]
+        return result
+
+
+class ModelScorers:
+    def __init__(self, structure: Path, wildtype: str, chain_id: str, cpu_only: bool, immdir: Path):
+        device = _device(cpu_only)
+        print(f"Loading local scorers on {device}...")
+        self.deepsol = DeepSolNetScorer(device)
+        self.esm3 = ESM3Scorer(structure, wildtype, chain_id, device)
+        self.janus = JanusDDGScorer(wildtype, immdir, cpu_only)
+
+    def score_many(self, wildtype: str, sequences: list[str]) -> dict[str, tuple[float, float, float]]:
+        soluble = self.deepsol.score_many(sequences)
+        esm_nll = self.esm3.score_many(sequences)
+        janus_ddg = self.janus.score_many(sequences)
+        return {
+            sequence: (float(soluble[index]), float(esm_nll[index]), float(janus_ddg[index]))
+            for index, sequence in enumerate(sequences)
+        }
+
+
+def write_outputs(
+    identifier: str,
+    wildtype: str,
+    population: list[Candidate],
+    scores: dict[str, tuple[float, float, float]],
+    outdir: Path,
+    job_name: str,
+) -> tuple[Path, Path]:
+    ranks, _crowding = pareto_ranks_and_crowding(population, scores)
+    ordered = sorted(
+        population,
+        key=lambda item: (
+            ranks[item.sequence],
+            sum(a != b for a, b in zip(wildtype, item.sequence)),
+            item.identifier,
+        ),
+    )
+    outdir.mkdir(parents=True, exist_ok=True)
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", identifier)
+    prefix = f"{job_name}_" if job_name else ""
+    fasta_path = outdir / f"{prefix}sol_{safe_id}.fasta"
+    csv_path = outdir / f"{prefix}sol_{safe_id}.csv"
+    with fasta_path.open("w", encoding="utf-8") as handle:
+        for item in ordered:
+            handle.write(f">{item.identifier}\n")
+            for start in range(0, len(item.sequence), 80):
+                handle.write(item.sequence[start : start + 80] + "\n")
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["ID", "Pareto_Front", "Sequence"])
+        for item in ordered:
+            writer.writerow([item.identifier, ranks[item.sequence] + 1, item.sequence])
+    return fasta_path, csv_path
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Structure-guided multiobjective protein solubilization.")
+    parser.add_argument("sequence", help="Single-record FASTA path or ID:SEQUENCE string")
+    parser.add_argument("structure", type=Path, help="Wild-type PDB or mmCIF structure")
+    parser.add_argument("--rounds", type=int, required=True, help="Number of guided-mutation rounds")
+    parser.add_argument("--fixed-residues", default="", help="Comma- or space-separated 1-based residue indices")
+    parser.add_argument("--outdir", type=Path, default=Path.cwd(), help="Output directory (default: current directory)")
+    parser.add_argument("--immdir", type=Path, default=Path.cwd(), help="Intermediate and history directory")
+    parser.add_argument("--job-name", "--job_name", default="", help="Prefix for output files and subdirectories")
+    parser.add_argument("--chain-id", default="detect", help="Structure chain ID, or 'detect' (default)")
+    parser.add_argument("--cpu-only", action="store_true", help="Force all compatible scorers to CPU")
+    parser.add_argument("--seed", type=int, default=0, help="Random seed for evolutionary operators")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.rounds < 1:
+        raise SystemExit("--rounds must be at least 1.")
+    if not args.structure.is_file():
+        raise SystemExit(f"Structure file not found: {args.structure}")
+    identifier, wildtype = parse_sequence(args.sequence)
+    fixed = parse_fixed_residues(args.fixed_residues, len(wildtype))
+    outdir = args.outdir.expanduser()
+    immdir = args.immdir.expanduser()
+    if args.job_name:
+        outdir /= args.job_name
+        immdir /= args.job_name
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", identifier)
+    history_path = immdir / f"{safe_id}-history.csv"
+    scorers = ModelScorers(args.structure, wildtype, args.chain_id, args.cpu_only, immdir)
+
+    def score_many(sequences: list[str]) -> dict[str, tuple[float, float, float]]:
+        return scorers.score_many(wildtype, sequences)
+
+    population, scores = run_optimization(
+        identifier,
+        wildtype,
+        fixed,
+        args.rounds,
+        score_many,
+        history_path,
+        seed=args.seed,
+    )
+    fasta_path, csv_path = write_outputs(
+        identifier, wildtype, population, scores, outdir, args.job_name
+    )
+    print(f"Wrote {fasta_path}")
+    print(f"Wrote {csv_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
 

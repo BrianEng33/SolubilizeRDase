@@ -9,7 +9,7 @@ Multiobjective optimization algorithms can use sequence-based models to score mu
 ## Notes
 All sequence data is kept local and not sent to servers. 
 Model weights are kept locally. 
-Main script designed to work with Della computing. 
+Main script designed to work on the Della computing cluster, ideally with GPU acceleration. 
 https://researchcomputing.princeton.edu/systems/della#GPU-Jobs
 
 # Methodology 
