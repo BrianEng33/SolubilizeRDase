@@ -8,10 +8,12 @@ import io
 
 # imports needed for GPU-compatibility (if needed)
 
+
 # imports needed for ESM3 
+import torch # as ESM3 is built on it, helpful to have it
 from esm.sdk.api import ESMProtein
 from esm.utils.structure.protein_chain import ProteinChain
-from esm.utils.types import FunctionAnnotation
+from esm.utils.types import FunctionAnnotation # not sure if needed yet
 
 # BioPython modules - usage commented beneath.
 from Bio import SeqIO # for parsing fasta files
@@ -127,11 +129,22 @@ elif "cif" in protein_path.lower()[-3:]:
 protein, protein_chain = parse_structure_file(IDs[0], protein_path, type) 
 # returns ESM3Protein and ProteinChain object
 
-# Print test that worked on git commit 
-#print("Protein is:")
-#print(protein)
+# Print test that worked, for version pushed to git commit.  
+print("Protein is:")
+print(protein) # outputs all parts of the protein
+print(protein.sequence) # outputs the sequence
+print(protein.secondary_structure) # outputs None
+print(protein.sasa) # outputs None
+print(protein.function_annotations) # outputs None
+print(protein.coordinates) # outputs a tensor of coordinates
+
+
 #print("Protein Chain is:")
 #print(protein_chain)
+
+# some tutorials set secondary structure: protein.secondary_structure = get_approximate_ss(protein_chain)
+# but we skip this so that it remains masked and doesn't affect the scoring too much (we want diverse sequences)
+# Combining both 3D coordinates w/ SS (SS8) for same residues can be redundant and over-constraining for scoring - AIO
 
 # former ESM3 object creation:
 #str_io = rcsb.fetch(pdb_id, "pdb")
@@ -140,6 +153,12 @@ protein, protein_chain = parse_structure_file(IDs[0], protein_path, type)
 #protein_chain = ProteinChain.from_pdb(structure, chain_id="A", id=name)
 # from_pdb accepts a local file path for the structural file.
 #protein = ESMProtein.from_protein_chain(protein_chain)
+
+# best way to go about scoring may be to use this reference, but it's for esmc:
+# https://github.com/Biohub/esm/blob/main/cookbook/tutorials/esmc_mutation_scoring.ipynb 
+# reliance on: get_leave_one_out_logits() which is custom defined to process a client and sequence 
+# and return probabitilies of mutations happening at each position in the sequence. 
+
 
 
 # involves definition of sequence and structure tracks
