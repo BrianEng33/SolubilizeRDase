@@ -1,17 +1,26 @@
-# reference:
+# references:
 # https://colab.research.google.com/github/biohub/esm/blob/main/cookbook/tutorials/esmprotein.ipynb#scrollTo=FYDalN5d1ZUi 
+# https://biopython.org/docs/1.84/Tutorial/chapter_pdb.html 
 
 # standard Python imports
 import sys # for exit status
 import argparse # argparse standard
-import io
+import io # for cif -> pdb
+import os # for telling ESM3 where to look for the model
+from pathlib import Path # dynamic filepath generation relative to repo
 
 # imports needed for GPU-compatibility (if needed)
 
+# Keep model access offline; the ESM3 weights are loaded from MODEL_ROOT below.
+os.environ["HF_HUB_OFFLINE"] = "1"
+# Resolve the repo root relative to this script's location
+# .parent = src/, .parents[1] = my-repo/
 
 # imports needed for ESM3 
 import torch # as ESM3 is built on it, helpful to have it
-from esm.sdk.api import ESMProtein
+from esm.models.esm3 import ESM3 # important for accessing the local model
+# ESMProteins should interact with ESM3InferenceClient
+from esm.sdk.api import ESMProtein, ESM3InferenceClient 
 from esm.utils.structure.protein_chain import ProteinChain
 from esm.utils.types import FunctionAnnotation # not sure if needed yet
 
@@ -29,6 +38,50 @@ from Bio.PDB.MMCIFParser import MMCIFParser
 
 #from Bio.PDB.binary_cif import BinaryCIFParser
 #parser = BinaryCIFParser()
+
+# Dynamic identification of filepath of esm3 model. 
+# suggested by GPT I think
+PROJECT_ROOT = Path(__file__).resolve().parent # one level up from the script
+MODEL_ROOT = PROJECT_ROOT / "models"
+
+
+def load_local_esm3(device): # GPT-suggested solution for loading local model
+    """Load ESM3 and its structure encoder from the repository's local model folder.
+
+    The ESM library normally resolves these weights through the Hugging Face
+    snapshot cache. Redirect its lookups temporarily so this load stays local.
+    """
+    model_root = MODEL_ROOT / "esm3-sm-open-v1"
+    # These are the only checkpoint files needed for structure-conditioned scoring.
+    required_files = (
+        "data/weights/esm3_sm_open_v1.pth",
+        "data/weights/esm3_structure_encoder_v0.pth",
+    )
+    missing_files = [name for name in required_files if not (model_root / name).is_file()]
+    if missing_files:
+        missing = ", ".join(str(model_root / name) for name in missing_files)
+        raise FileNotFoundError(f"Missing local ESM3 model files: {missing}")
+
+    import esm.pretrained as esm_pretrained
+    import esm.utils.constants.esm3 as esm3_constants
+
+    original_pretrained_data_root = esm_pretrained.data_root
+    original_constants_data_root = esm3_constants.data_root
+    # ESM calls each lookup with a model name; return our local repository root.
+    esm_pretrained.data_root = lambda _model: model_root
+    esm3_constants.data_root = lambda _model: model_root
+    try:
+        model = ESM3.from_pretrained("esm3_sm_open_v1", device=device)
+        if device.type == "cpu":
+            # The CPU structure features are float32; match the checkpoint to avoid dtype errors.
+            model = model.float()
+        # ESM loads this encoder lazily when coordinates are first encoded.
+        model.get_structure_encoder()
+    finally:
+        # Do not leave process-wide ESM loader state modified after initialization.
+        esm_pretrained.data_root = original_pretrained_data_root
+        esm3_constants.data_root = original_constants_data_root
+    return model.eval()
 
 # checks structural file and will get ID from fasta file and type from arg parsing  
 def parse_structure_file(ID, filepath, type): 
@@ -62,11 +115,16 @@ def parse_structure_file(ID, filepath, type):
         # cannot use from_cif as it doesn't exist.     
         # Parse the mmCIF file by converting to PDB file.
         #Write chain A to "an in-memory PDB stream" (AIO)
-        pdb_io = PDBIO() 
+        pdb_io = PDBIO() # BioPDB class for writing Structure object or Structure subset to PDB or PQR file. - AIO
         pdb_io.set_structure(structure) # set a new pdb object to the structure variable
 
-        pdb_stream = io.StringIO() # we imported io for this
+        pdb_stream = io.StringIO() # we imported io for this 
+        # could have also called this a pdb_buffer = io.StringIO()
         pdb_io.save(pdb_stream) # AIO wanted us to def a selector ChainSelect class. We don't
+        # instead .save method writes a PDB file to the filepath of pdb_stream
+        # but because pdb_stream is an io.StringIO() text steram, it just exists in mem, no new file created locally
+        # which is perfect
+        print(".cif converted to .pdb file in memory.") # Confirmation
         pdb_stream.seek(0) # move file cursor to byte pos 0. 
 
         protein_chain = ProteinChain.from_pdb(pdb_stream, chain_id="A", id=ID)
@@ -137,6 +195,15 @@ print(protein.secondary_structure) # outputs None
 print(protein.sasa) # outputs None
 print(protein.function_annotations) # outputs None
 print(protein.coordinates) # outputs a tensor of coordinates
+
+# setting up the ESM3 model
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+model = load_local_esm3(device)
+
+print("Printing model:")
+print(model) # to test
+#tokenizer = EsmSequenceTokenizer()
+
 
 
 #print("Protein Chain is:")
