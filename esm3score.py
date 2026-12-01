@@ -134,6 +134,9 @@ def parse_structure_file(ID, filepath, type):
     
     return protein, protein_chain
 
+def structure_cond_esm3_score():
+    return
+
 # processing arguments: input pdb or cif file, fasta file
 
 # """esm3score.py --protein_path=/path/to/pdb/or/cif --seq_path=/path/to/fasta/file 
@@ -202,12 +205,8 @@ model = load_local_esm3(device)
 
 print("Printing model:")
 print(model) # to test
-#tokenizer = EsmSequenceTokenizer()
 
-
-
-#print("Protein Chain is:")
-#print(protein_chain)
+#tokenizer = EsmSequenceTokenizer() # don't know where this came from
 
 # some tutorials set secondary structure: protein.secondary_structure = get_approximate_ss(protein_chain)
 # but we skip this so that it remains masked and doesn't affect the scoring too much (we want diverse sequences)
@@ -226,10 +225,6 @@ print(model) # to test
 # reliance on: get_leave_one_out_logits() which is custom defined to process a client and sequence 
 # and return probabitilies of mutations happening at each position in the sequence. 
 
+# Call the ESM3 scoring function
+structure_cond_esm3_score()
 
-
-# involves definition of sequence and structure tracks
-
-# creation 
-
-# scoring function 

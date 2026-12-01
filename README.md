@@ -1,62 +1,306 @@
-# Details
-This project has the goal of solubilizing proteins through iterative mutation, guided by protein language models.
+# SolubilizeRDase
 
-## Theory
-Deep learning and protein language models are able to capture the language of protein sequences, as well as the rules of sequence-structure relationships. For these models, training sets of protein sequence data (essentially multiple sequence alignments) may intentionally reflect certain underlying protein properties. For instance a model trained on only soluble proteins can predict/infer about which protein sequences fold into soluble proteins. We are interested in these types of models for this project.
+SolubilizeRDase performs local, structure-guided protein sequence optimization. It starts with a wild-type amino acid sequence and repeatedly proposes mutations, scores those sequences with three protein models, and keeps a diverse Pareto-optimal population.
 
-Multiobjective optimization algorithms can use sequence-based models to score mutant protein sequences and allow for iterative, solubility-focused optimization of input protein sequence(s).
+The implementation is in [`solubilize.py`](./solubilize.py). It uses pymoo only for non-dominated sorting and crowding-distance-based Pareto ranking. It does not currently use pymoo's `Problem`, `NSGAII`, or `minimize` interfaces; crossover, mutation, tournament selection, population survival, caching, and the round loop are implemented directly in this script.
 
-## Notes
-All sequence data is kept local and not sent to servers. 
-Model weights are kept locally. 
-Main script designed to work on the Della computing cluster, ideally with GPU acceleration. 
-https://researchcomputing.princeton.edu/systems/della#GPU-Jobs
+## Objectives
 
-# Methodology 
+For each candidate sequence, the script computes:
 
-## Key Objectives and Scorers
-1. Solubility scoring: DeepSolNet enables scoring of mutant protein structures. It is fast with GPU acceleration and should be able to run entirely locally using its model.
-2. Structure-conditioned log-likelihood: ESM3 enables scoring of protein sequences conditioned over several different unmasked tracks, including sequence, structure, and function, among others. We are interested in the structure track, as this conditions the iterative mutation process using the original coordinates of the input protein file. The metric should be structure-conditional Negative Log-Likelihood, or something similar. 
-3. Change in folding stability (delta-delta-G) between a mutant sequence and host sequence. JanusDDG can score this well, as it is physics-based, operates on sequences, and scores DDG for mutant sequences with even large numbers of mutations. 
+1. **Solubility probability**: DeepSolNet predicts whether the sequence is soluble. Higher is better.
+2. **ESM3 structure-conditioned negative log-likelihood (NLL)**: ESM3 evaluates the probability of the mutant residues while conditioned on the input structure and secondary structure. Lower is better.
+3. **JanusDDG change in folding stability (ddG)**: JanusDDG predicts the change in folding free energy from the wild-type sequence. Higher indicates a more stabilizing predicted change.
 
+The objective tuple is converted to minimization form in [`objective_tuple`](./solubilize.py#L103-L106):
 
-## Optimization Algorithm
-2. NSGA-II or NSGA-III via pymoo. 
-Non-dominated genetic sorting algorithms are good at handling multiple objectives by generating Pareto fronts of the solution space, and ensuring the objective-based optimization doesn't get caught in local minima too often, which is essential for navigating the landscape of protein sequences. Termination occurs once an arbitrary input number of rounds of optimization have occurred. 
+```python
+(-soluble_probability, esm_nll, -janus_ddg)
+```
 
+This means minimizing DeepSolNet's negated probability favors high solubility, minimizing ESM3 NLL favors residues well supported by the structure-conditioned model, and minimizing negated JanusDDG favors high predicted ddG.
 
-## Implementation 
-The script of solubilize.py takes several required inputs: path to a protein sequence (.faa, .fasta, other fasta endings) or string of the identifier and sequence, path to a protein structure file (pdb or cif), a list of fixed residues to not mutate, and an integer N that is the number of rounds of optimization that occur. The optimization algorithm in solubilize.py reads the fasta file and processes it into an identifier and sequence format, and it builds the list of residue indices that can be mutated. Applies crossover operator from NSGA-II to swap the mutations of different individuals (sequences) in the population, and for this we use default NSGA-II tournament-style selection of parents and child generation mechanics, as long as children don't replace parents. Crossover doesn't choose a point to split the parents that interferes with a fixed region of the sequence, or if it does it restores the fixed region's original sequence from the input.
+## Command-Line Usage
 
-Following crossover, mutation is applied. For each sequence in the new population (size=1 at the start) which includes both parents and children, an index to mutate is randomly selected, and the 19 other mutant sequences with a different choice of amino acid at that position are created and added to the population only if they are unique (in that the population does not currently have that sequence). Each sequence in the now mutated and crossed population are scored by the three scorers: DeepSolNet, ESM3, JanusDDG. The scoring functions output values that can be processed by NSGA-II (so ideally the values get smaller or minimized in some way). 
-- DeepSolNet outputs a probability between 0 and 1, where 1 is more soluble and 0 is less soluble. This is negated so that NSGA-II can minimize it.
-- JanusDDG outputs floats that can be negative for destabilizing or higher positive values for stabilizing, not necessarily bounded by 1 and -1. Is negated for NSGA-II minimization.
-- ESM3 outputs positive values that approach 0 as predicted likelihood increases. This is great already.
+The required arguments are an input protein and a structure:
 
-A Pareto front is generated for all the sequences (parents and children) based on their scores. Population cap of 150 sequences. All sequences are kept if the size remains <= 150, but if population exceeds 150, only the top 100 best according to the Pareto Fronts + 50 randomly chosen non-best (not in the 100) survive and move to the next round, while the rest are discarded/don't survive.
+```bash
+python solubilize.py "protein_id:SEQUENCE" structure.pdb --rounds 10
+```
 
-The following rounds repeat this process. Throughout the iterative process sequences are given IDs using mutation convention, e.g. A76L for alanine changing to leucine at 76. So "original_protein_ID-A76L-L90A" could be a mutant with two deviations from the input sequence. And so on. 
-If sequences emerge that have already been scored (i.e. in a previous round they were discarded) reduce computation by reusing their previously computed score, which can be found in a dictionary cache of all sequence IDs and their scores. This cache can be formatted into a csv file: original_protein_ID-history.csv.
-Per normal NSGA-II standards, we don't decrease the population size. We terminate after N rounds of guided mutation, where N came from the script input. 
-The final outputs of solubilize.py are a sol_original_protein_ID.fasta file and sol_original_protein_ID.csv file. The fasta file is a simple list of the surviving 150 sequences, in order of Pareto front and then fewest mutation count, and then alphanumerical order of identifiers if tiebreaks are needed. The csv file records from left to right: seq ID, pareto front #, and amino acid sequence, for all 150 surviving sequences. Same order as the fasta file. 
+The sequence argument can also be:
 
-Solubilize.py is modularized into different parts, like parsing step, crossover step, mutation step, scoring step, writing step, and whatever other sections are needed. The scoring step relies on three scoring functions which can utilize gpu acceleration, or optionally not use gpu acceleration if solubilize.py is given the flag --cpu-only.
+- `identifier:SEQUENCE`
+- `identifier SEQUENCE`
+- A single-record FASTA file
+- An inline FASTA record beginning with `>`
 
-We note that ESM3 has many different tracks but the SASA track remains masked as to allow for greater variability in solutions. SS track stays unmasked. 
+The structure may be a PDB or mmCIF file. Required and optional arguments are defined by [`build_parser`](./solubilize.py#L596-L609).
 
-We also note that Janus-DDG takes CSV inputs with specific formatting, so create an  intermediate dir called immdir to hold this and other intermediate files (like the DDG scores of discarded mutants). 
+### Options
 
-Optional arguments:
---outdir=where to write sol_original_protein_ID.csv
---immdir=directory for immediate files, also is the place to write JanusDDG intermediate csv files and the history csv file. 
-Defaults for outdir and immdir is the working directory from where the script is run (not the same directory as the script necessarily). 
---job_name=name of the job, if used this gets prepended to output fasta and csv file, as well as to "outdir" and "immdir"
+- `sequence`: Wild-type protein identifier and sequence, or path to a single-record FASTA file.
+- `structure`: Wild-type PDB or mmCIF structure.
+- `--rounds`: Number of evolutionary rounds. Must be at least 1.
+- `--fixed-residues`: 1-based residue indices that cannot be mutated, separated by commas or whitespace.
+- `--outdir`: Directory for the final FASTA and CSV; defaults to the current working directory.
+- `--immdir`: Directory for intermediate JanusDDG files and score history; defaults to the current working directory.
+- `--job-name`: Adds a subdirectory and filename prefix for outputs.
+- `--chain-id`: Structure chain to use, or `detect` to infer a single usable chain.
+- `--cpu-only`: Runs compatible model inference on CPU.
+- `--seed`: Seed for Python's evolutionary random operations.
 
-## Project filetree
+For example:
 
-The main solubilize.py file contains logic for parsing input data, executing crossover and random mutation on the solutions through NSGA-II, etc. 
-The reference-files currently has some reference code for the way ESM3 protein objects are set up, how ESM3 methods and functions are used together in a way that enables scoring of sequences. These are only examples and not sure if they work... 
+```bash
+python solubilize.py inputs/protein.fasta inputs/protein.cif \
+  --rounds 10 \
+  --fixed-residues "1, 2, 50" \
+  --chain-id A \
+  --job-name example_run \
+  --outdir outputs \
+  --immdir intermediates
+```
 
-/inputs are for users to utilize when specifying paths to sequence and structure files. Same for /outputs.
+With `--job-name example_run`, both `--outdir` and `--immdir` receive an `example_run` subdirectory.
 
-/models contains any downloaded weights or code needed to run the scoring functions. 
+## Implementation Overview
+
+The complete workflow is orchestrated by [`main`](./solubilize.py#L611-L641):
+
+1. Parse the protein and fixed residue list.
+2. Resolve output and intermediate directories.
+3. Initialize all three scorers.
+4. Run the custom optimization loop.
+5. Rank the final population and write FASTA and CSV outputs.
+
+The evolutionary loop is in [`run_optimization`](./solubilize.py#L242-L292).
+
+```text
+wild-type sequence
+        |
+        v
+population = [wild type]
+        |
+        v
+for each round:
+  crossover parents
+  mutate sequences
+  score sequences not in history
+  rank population with Pareto fronts
+  retain a diverse capped population
+        |
+        v
+final Pareto-ranked population
+```
+
+## Core Data Model
+
+### `Candidate`
+
+[`Candidate`](./solubilize.py#L29-L32) is an immutable `dataclass` representing one solution in the population:
+
+- `sequence`: The candidate amino acid sequence.
+- `identifier`: A readable mutation identifier, for example `protein-A76L-L90A`.
+
+Candidate objects are frozen, so a mutation or crossover creates a new candidate instead of changing an existing one.
+
+### Score Cache
+
+One score tuple is stored for every sequence:
+
+```python
+{
+    "SEQUENCE": (
+        soluble_probability,
+        esm_nll,
+        janus_ddg,
+    )
+}
+```
+
+The cache is loaded from and written to a CSV history file by [`_read_history`](./solimilize.py#L185-L199) and [`_write_history`](./solubilize.py#L202-L213). With `--job-name`, the filename is also prefixed through the directory setup in [`main`](./solubilize.py#L611-L641).
+
+The default history name is:
+
+```text
+<sanitized_identifier>-history.csv
+```
+
+The CSV columns are `ID`, `Sequence`, `DeepSolNet`, `ESM3_NLL`, and `JanusDDG`. Caching avoids rescoring sequences that have appeared in earlier rounds or earlier runs using the same history file.
+
+## Input Parsing
+
+[`parse_sequence`](./solubilize.py#L35-L78) accepts a FASTA path, an inline FASTA record, or several identifier/sequence formats. It removes whitespace and validates that the sequence contains only the standard amino acid alphabet `ACDEFGHIKLMNPQRSTVWY`.
+
+[`parse_fixed_residues`](./solubilize.py#L91-L101) converts 1-based residue indices to 0-based set indices and validates that every index is within the sequence.
+
+[`candidate_id`](./solubilize.py#L82-L88) formats sequence changes using standard mutation notation. For example, alanine 76 changing to leucine and leucine 90 changing to alanine becomes `A76L-L90A`.
+
+## Pareto Ranking and Selection
+
+### Objective Conversion
+
+[`objective_tuple`](./solubilize.py#L103-L106) returns the three values in pymoo minimization form.
+
+### Fronts and Crowding Distance
+
+[`pareto_ranks_and_crowding`](./solubilize.py#L108-L138):
+
+1. Converts candidate scores to a NumPy objective matrix.
+2. Calls pymoo's `NonDominatedSorting().do(objectives)`.
+3. Assigns the first non-dominated set rank 0, the next rank 1, and so on.
+4. Computes crowding distance within each front.
+5. Gives boundary candidates infinite crowding distance.
+
+Crowding distance preserves diversity by favoring candidates in less densely populated regions of objective space. Pymoo supplies the non-dominated sorting implementation; the script's tournament key and survivor ordering use the resulting ranks and distances.
+
+## Evolutionary Operators
+
+### Tournament Selection
+
+[`_tournament`](./solubilize.py#L141-L147) randomly samples two parents and compares:
+
+```python
+(pareto_rank, -crowding_distance, identifier)
+```
+
+Lower Pareto rank wins. For equal ranks, larger crowding distance wins. The identifier provides a deterministic final tie-breaker.
+
+### Crossover
+
+[`_crossover`](./solubilize.py#L150-L165) chooses a random cut point between 1 and `len(wildtype) - 1`, then combines the prefix of one parent with the suffix of the other.
+
+Fixed residues are restored to their wild-type amino acids after crossover. This guarantees that no fixed position changes. If the sequence has fewer than two residues, crossover returns the wild type.
+
+### Mutation
+
+[`_mutants`](./solubilize.py#L168-L182) randomly chooses one mutable position and creates one mutant for each of the 19 alternative standard amino acids. Positions designated as fixed are never selected.
+
+Sequences are deduplicated before scoring, so repeated crossover or mutation products do not generate duplicate work.
+
+### Survivor Selection
+
+[`_survivors`](./solubilize.py#L216-L237) orders the combined population by:
+
+1. Pareto rank.
+2. Crowding distance.
+3. Number of mutations from the wild type.
+4. Candidate identifier.
+
+If the population is at or below the cap, all candidates survive. Otherwise, the first 100 candidates are retained as elite candidates and 50 additional candidates are sampled randomly from the remaining pool. This gives the script a configurable population cap of 150 while retaining random diversity outside the explicit Pareto/crowding ordering.
+
+The `elite_count=100` and `population_cap=150` arguments are defined in [`run_optimization`](./solubilize.py#L242-L252), while the actual ranking and truncation occur in `_survivors`.
+
+## Round Execution
+
+[`run_optimization`](./solubilize.py#L242-L292) begins with only the wild-type [`Candidate`](./solubilize.py#L29-L32). Each round:
+
+1. Uses the current population as potential parents.
+2. Runs tournament selection and crossover once for every parent when the population contains multiple sequences.
+3. Adds each sequence produced by crossover or already present in the population to a sequence-deduplicated pool.
+4. Generates 19 single-point mutants for each pooled sequence.
+5. Scores only sequences missing from the history cache.
+6. Verifies that every pooled sequence received all three scores.
+7. Computes Pareto ranks and crowding distance.
+8. Retains at most 150 sequences.
+9. Writes the updated history CSV and prints the round summary.
+
+The loop terminates after the configured number of rounds. It does not use a pymoo or separate convergence callback; round count is the stopping criterion.
+
+## Model Scorers
+
+### `ModelScorers`
+
+[`ModelScorers`](./solubilize.py#L543-L558) is the aggregate scorer used by the optimization loop. It initializes one scorer for every objective and exposes `score_many`, which returns:
+
+```python
+sequence -> (deep_sol_probability, esm_nll, janus_ddg)
+```
+
+### `DeepSolNetScorer`
+
+[`DeepSolNetScorer`](./solubilize.py#L328-L369) uses ESMC embeddings and a locally stored DeepSolNet classifier checkpoint.
+
+- Loads `models/DeepSolNet/data/models/solubility_model.pth`.
+- Encodes each sequence with ESMC.
+- Passes embeddings through DeepSolNet.
+- Returns the softmax probability for the soluble class.
+- A class probability closer to 1 means more soluble.
+
+The script raises an explicit error if the checkpoint is missing or still a Git LFS pointer.
+
+### `ESM3Scorer`
+
+[`ESM3Scorer`](./solubilize.py#L372-L460) conditions ESM3 on the wild-type structure and predicted secondary structure.
+
+- Loads PDB or mmCIF coordinates.
+- Verifies that the selected structure chain has the same residue count and sequence as the wild type.
+- Predicts and stores the wild-type secondary-structure track.
+- Creates a sequence prompt in which mutated residues are masked.
+- Leaves structure and secondary structure available to the model.
+- Sums the negative log probabilities of each changed residue.
+
+The returned score is approximately 0 for a wild-type sequence and generally increases as ESM3 finds the candidate residue choices less likely under the supplied structural context.
+
+### `JanusDDGScorer`
+
+[`JanusDDGScorer`](./solubilize.py#L463-L541) writes the candidate set to a temporary CSV, invokes the local JanusDDG process, and reads its ddG predictions.
+
+The intermediate CSV format is:
+
+```csv
+ID,Sequence,MTS
+variant_0,WILDTYPE,A76L-L90A
+```
+
+Wild-type and mutant strings are supplied because JanusDDG evaluates ddG relative to the host sequence. The scorer creates `janusddg_input.csv` and `janusddg_output/` in `--immdir`, and returns `0.0` for a wild-type sequence.
+
+### Device Selection
+
+[`_device`](./solubilize.py#L295-L302) selects CPU or CUDA. MPS is converted to CPU inside `ESM3Scorer` for compatibility. `--cpu-only` forces CPU for all compatible model paths.
+
+## Structure Loading
+
+[`load_structure_protein`](./solubilize.py#L305-L326) loads PDB or mmCIF structures into an ESM protein object.
+
+- PDB files are loaded directly by ESM.
+- mmCIF files are converted through Biotite.
+- `--chain-id detect` selects the first chain in the structure.
+- The selected chain is validated against the wild-type sequence and residue count.
+
+## Outputs
+
+[`write_outputs`](./solubilize.py#L561-L594) ranks the final population and writes two files:
+
+```text
+<job_name>_<identifier>.fasta
+<job_name>_<identifier>.csv
+```
+
+The FASTA file contains final candidate sequences in Pareto rank order. The CSV file contains:
+
+```text
+ID,Pareto_Front,Sequence
+```
+
+Where `Pareto_Front` is displayed as a 1-based human-readable front number, while the internal rank is 0-based.
+
+The FASTA and CSV both sort candidates by:
+
+1. Pareto front.
+2. Mutation count from the wild type.
+3. Candidate identifier.
+
+The final `Pareto_Front` column is also written to the CSV, but objective score values are retained only in the history CSV.
+
+## Important File and Directory Paths
+
+- [`solubilize.py`](./solubilize.py): CLI, evolutionary operators, scoring orchestration, and output generation.
+- [`models/`](./models): Local model sources, weights, and caches.
+- [`reference-files/`](./reference-files): Standalone ESM examples and reference scripts.
+- [`inputs/`](./inputs): Example protein sequences and structures.
+- [`outputs/`](./outputs): Suggested location for final generated files.
+- [`intermediates/`](./intermediates): Suggested location for JanusDDG and history files.
+
+All scoring is performed locally. Sequence and model data are not sent to a remote server. GPU acceleration is used for compatible models when CUDA is available unless `--cpu-only` is set.
