@@ -598,8 +598,7 @@ def write_outputs(
     with fasta_path.open("w", encoding="utf-8") as handle:
         for item in ordered:
             handle.write(f">{item.identifier}\n")
-            for start in range(0, len(item.sequence), 80):
-                handle.write(item.sequence[start : start + 80] + "\n")
+            handle.write(item.sequence + "\n")
     with csv_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["ID", "Pareto_Front", "Sequence"])
