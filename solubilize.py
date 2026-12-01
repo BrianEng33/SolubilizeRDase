@@ -553,12 +553,15 @@ class ModelScorers:
         cpu_only: bool,
         immdir: Path,
         job_name: str = "",
+        janus_cpu_only: bool = False,
     ):
         device = _device(cpu_only)
         print(f"Loading local scorers on {device}...")
         self.deepsol = DeepSolNetScorer(device)
         self.esm3 = ESM3Scorer(structure, wildtype, chain_id, device)
-        self.janus = JanusDDGScorer(wildtype, immdir, cpu_only, job_name)
+        self.janus = JanusDDGScorer(
+            wildtype, immdir, cpu_only or janus_cpu_only, job_name
+        )
 
     def score_many(self, wildtype: str, sequences: list[str]) -> dict[str, tuple[float, float, float]]:
         soluble = self.deepsol.score_many(sequences)
@@ -616,6 +619,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--job-name", "--job_name", default="", help="Prefix for output files and subdirectories")
     parser.add_argument("--chain-id", default="detect", help="Structure chain ID, or 'detect' (default)")
     parser.add_argument("--cpu-only", action="store_true", help="Force all compatible scorers to CPU")
+    parser.add_argument(
+        "--janus-cpu-only",
+        action="store_true",
+        help="Run JanusDDG on CPU while other scorers use the automatically selected device",
+    )
     parser.add_argument("--seed", type=int, default=0, help="Random seed for evolutionary operators")
     return parser
 
@@ -638,7 +646,13 @@ def main(argv: list[str] | None = None) -> int:
     history_prefix = f"{job_name}_" if job_name else ""
     history_path = immdir / f"{history_prefix}{safe_id}-history.csv"
     scorers = ModelScorers(
-        args.structure, wildtype, args.chain_id, args.cpu_only, immdir, job_name
+        args.structure,
+        wildtype,
+        args.chain_id,
+        args.cpu_only,
+        immdir,
+        job_name,
+        janus_cpu_only=args.janus_cpu_only,
     )
 
     def score_many(sequences: list[str]) -> dict[str, tuple[float, float, float]]:

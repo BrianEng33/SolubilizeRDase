@@ -48,6 +48,7 @@ The structure may be a PDB or mmCIF file. Required and optional arguments are de
 - `--job-name`: Adds a matching subdirectory and filename prefix to generated final, history, and JanusDDG files.
 - `--chain-id`: Structure chain to use, or `detect` to infer a single usable chain.
 - `--cpu-only`: Runs compatible model inference on CPU.
+- `--janus-cpu-only`: Runs only JanusDDG on CPU while DeepSolNet/ESMC and ESM3 use CUDA when available. `--cpu-only` still forces all scorers to CPU.
 - `--seed`: Seed for Python's evolutionary random operations.
 
 For example:

@@ -519,6 +519,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--job-name", "--job_name", default="", help="Output subdirectory and filename prefix")
     parser.add_argument("--chain-id", default="detect", help="Structure chain ID, or 'detect'")
     parser.add_argument("--cpu-only", action="store_true", help="Run compatible inference on CPU")
+    parser.add_argument(
+        "--janus-cpu-only",
+        action="store_true",
+        help="Run JanusDDG on CPU while other scorers use the automatically selected device",
+    )
     parser.add_argument("--seed", type=int, default=1, help="Random seed (default: 1)")
     return parser
 
@@ -568,7 +573,13 @@ def main(argv: list[str] | None = None) -> int:
     history_path = immdir / f"{history_prefix}{safe_identifier}-history.csv"
 
     scorers = ModelScorers(
-        structure_path, wildtype, args.chain_id, args.cpu_only, immdir, job_name
+        structure_path,
+        wildtype,
+        args.chain_id,
+        args.cpu_only,
+        immdir,
+        job_name,
+        janus_cpu_only=args.janus_cpu_only,
     )
 
     def score_many(sequences: list[str]) -> dict[str, tuple[float, float, float]]:

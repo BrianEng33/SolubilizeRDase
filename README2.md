@@ -58,6 +58,7 @@ If the floats do not add up to 1, divide all by the sum of the numbers and use t
 - `--job-name`: Adds a matching subdirectory and filename prefix to generated final, history, and JanusDDG files.
 - `--chain-id`: Structure chain to use, or `detect` to infer a single usable chain. Default if not provided is to detect the chain from the structure file. 
 - `--cpu-only`: Runs compatible model inference on CPU.
+- `--janus-cpu-only`: Runs only JanusDDG on CPU while DeepSolNet/ESMC and ESM3 use CUDA when available. `--cpu-only` still forces all scorers to CPU.
 - `--seed`: Seed for Python's evolutionary random operations. Default is 1. 
 
 For example:

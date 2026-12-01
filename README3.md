@@ -30,6 +30,8 @@ The final CSV includes `ID`, `Pareto_Front`, `Sequence`, `DeepSolNet_Solubility_
 
 The score history is read and written through the existing helpers from `solubilize.py`; uncached sequences are scored and added as the run proceeds ([history and scoring loop](./v2solubilize.py#L305)).
 
+Use `--janus-cpu-only` to run JanusDDG on CPU while DeepSolNet/ESMC and ESM3 use CUDA when available. The broader `--cpu-only` flag forces all scorers to CPU.
+
 ## Libraries and Reuse
 
 - **Python standard library**: `argparse` defines the CLI; `csv` handles final output; `json` parses amino-acid weights; `random` drives seeded selection and variation; `math` validates and transforms values; and `re`, `dataclasses`, `pathlib`, and `typing` support parsing and data structures ([imports](./v2solubilize.py#L3)).
