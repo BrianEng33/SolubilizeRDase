@@ -26,7 +26,7 @@ All objectives are represented in minimization form: solubility probability is n
 
 ### Outputs
 
-The final CSV includes `ID`, `Pareto_Front`, `Sequence`, `DeepSolNet`, `ESM3`, and `JanusDDG`; the front number is one-based. A matching FASTA is also written ([output writer](./v2solubilize.py#L412)). With `--job-name`, outputs go in a matching subdirectory and filenames receive that prefix ([output path setup](./v2solubilize.py#L551)).
+The final CSV includes `ID`, `Pareto_Front`, `Sequence`, `DeepSolNet_Solubility_Probability`, `ESM3_NLL`, and `JanusDDG_DeltaDeltaG`; the score names describe each value, and the front number is one-based. A matching FASTA is also written ([output writer](./v2solubilize.py#L412)). With `--job-name`, final outputs, history, and JanusDDG input/result files include the job name in their filenames and are placed under a matching subdirectory ([output path setup](./v2solubilize.py#L551)).
 
 The score history is read and written through the existing helpers from `solubilize.py`; uncached sequences are scored and added as the run proceeds ([history and scoring loop](./v2solubilize.py#L305)).
 

@@ -461,10 +461,13 @@ class ESM3Scorer:
 
 
 class JanusDDGScorer:
-    def __init__(self, wildtype: str, immdir: Path, cpu_only: bool = False):
+    def __init__(
+        self, wildtype: str, immdir: Path, cpu_only: bool = False, job_name: str = ""
+    ):
         self.wildtype = wildtype
         self.immdir = immdir
         self.cpu_only = cpu_only
+        self.job_name = job_name
         self.source = MODEL_ROOT / "JanusDDG"
         if not (self.source / "models/JanusDDG_fine_tuned.pth").is_file():
             raise FileNotFoundError("JanusDDG checkpoint is missing under models/JanusDDG/models.")
@@ -491,12 +494,13 @@ class JanusDDGScorer:
             return [0.0] * len(sequences)
 
         self.immdir.mkdir(parents=True, exist_ok=True)
-        input_path = self.immdir / "janusddg_input.csv"
+        prefix = f"{self.job_name}_" if self.job_name else ""
+        input_path = self.immdir / f"{prefix}janusddg_input.csv"
         with input_path.open("w", newline="", encoding="utf-8") as handle:
             writer = csv.writer(handle)
             writer.writerow(["ID", "Sequence", "MTS"])
             writer.writerows(indexed_rows)
-        output_path = self.immdir / "janusddg_output"
+        output_path = self.immdir / f"{prefix}janusddg_output"
         output_path.mkdir(parents=True, exist_ok=True)
         env = dict(__import__("os").environ)
         env["PYTHONPATH"] = os.pathsep.join(
@@ -541,12 +545,20 @@ class JanusDDGScorer:
 
 
 class ModelScorers:
-    def __init__(self, structure: Path, wildtype: str, chain_id: str, cpu_only: bool, immdir: Path):
+    def __init__(
+        self,
+        structure: Path,
+        wildtype: str,
+        chain_id: str,
+        cpu_only: bool,
+        immdir: Path,
+        job_name: str = "",
+    ):
         device = _device(cpu_only)
         print(f"Loading local scorers on {device}...")
         self.deepsol = DeepSolNetScorer(device)
         self.esm3 = ESM3Scorer(structure, wildtype, chain_id, device)
-        self.janus = JanusDDGScorer(wildtype, immdir, cpu_only)
+        self.janus = JanusDDGScorer(wildtype, immdir, cpu_only, job_name)
 
     def score_many(self, wildtype: str, sequences: list[str]) -> dict[str, tuple[float, float, float]]:
         soluble = self.deepsol.score_many(sequences)
@@ -616,14 +628,18 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"Structure file not found: {args.structure}")
     identifier, wildtype = parse_sequence(args.sequence)
     fixed = parse_fixed_residues(args.fixed_residues, len(wildtype))
+    job_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", args.job_name.strip())
     outdir = args.outdir.expanduser()
     immdir = args.immdir.expanduser()
-    if args.job_name:
-        outdir /= args.job_name
-        immdir /= args.job_name
+    if job_name:
+        outdir /= job_name
+        immdir /= job_name
     safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", identifier)
-    history_path = immdir / f"{safe_id}-history.csv"
-    scorers = ModelScorers(args.structure, wildtype, args.chain_id, args.cpu_only, immdir)
+    history_prefix = f"{job_name}_" if job_name else ""
+    history_path = immdir / f"{history_prefix}{safe_id}-history.csv"
+    scorers = ModelScorers(
+        args.structure, wildtype, args.chain_id, args.cpu_only, immdir, job_name
+    )
 
     def score_many(sequences: list[str]) -> dict[str, tuple[float, float, float]]:
         return scorers.score_many(wildtype, sequences)
@@ -638,7 +654,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
     )
     fasta_path, csv_path = write_outputs(
-        identifier, wildtype, population, scores, outdir, args.job_name
+        identifier, wildtype, population, scores, outdir, job_name
     )
     print(f"Wrote {fasta_path}")
     print(f"Wrote {csv_path}")

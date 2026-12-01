@@ -45,7 +45,7 @@ The structure may be a PDB or mmCIF file. Required and optional arguments are de
 - `--fixed-residues`: 1-based residue indices that cannot be mutated, separated by commas or whitespace.
 - `--outdir`: Directory for the final FASTA and CSV; defaults to the current working directory.
 - `--immdir`: Directory for intermediate JanusDDG files and score history; defaults to the current working directory.
-- `--job-name`: Adds a subdirectory and filename prefix for outputs.
+- `--job-name`: Adds a matching subdirectory and filename prefix to generated final, history, and JanusDDG files.
 - `--chain-id`: Structure chain to use, or `detect` to infer a single usable chain.
 - `--cpu-only`: Runs compatible model inference on CPU.
 - `--seed`: Seed for Python's evolutionary random operations.
@@ -254,7 +254,7 @@ ID,Sequence,MTS
 variant_0,WILDTYPE,A76L-L90A
 ```
 
-Wild-type and mutant strings are supplied because JanusDDG evaluates ddG relative to the host sequence. The scorer creates `janusddg_input.csv` and `janusddg_output/` in `--immdir`, and returns `0.0` for a wild-type sequence.
+Wild-type and mutant strings are supplied because JanusDDG evaluates ddG relative to the host sequence. The scorer creates an input CSV and results directory in `--immdir`; when `--job-name` is set, the JanusDDG input and result filenames include that name. It returns `0.0` for a wild-type sequence.
 
 ### Device Selection
 

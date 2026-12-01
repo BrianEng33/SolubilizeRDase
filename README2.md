@@ -43,7 +43,7 @@ We use flags instead of positional parameters.
 - `--sequences`: Required*: If sequence is not provided, sequences points to a FASTA file of protein sequences in which the very first sequence is the wild-type protein, and all following sequences are used as a starting population of solutions. 
   - *Either the sequence or sequences flag must be provided, but not both.
 - `--structure`: Required: Wild-type PDB or mmCIF structure. Only one chain is considered to be the sequence and structural ensembles are currently not supported, but this may be added later. 
-- `mut-rate`: Mutation rate is a float between 0 and 1 inclusive, that is the probability a given residue of a protein sequence will get mutated during the mutation phase. Since every residue of a sequence is considered, this decimal should also be roughly the fraction of residues that end up being mutated in a length 100 protein. If not provided, default is 0.3. 
+- `--mut-rate`: Mutation rate is a float between 0 and 1 inclusive, that is the probability a given residue of a protein sequence will get mutated during the mutation phase. Since every residue of a sequence is considered, this decimal should also be roughly the fraction of residues that end up being mutated in a length 100 protein. If not provided, default is 0.3. 
 - `--prob-AA`: Set universal probabilities of mutating to a certain amino acid. Format is a JSON string of amino-acid and prob pairs, like so: 
  --config '{"A": 0.6, "D": 0.15, "R": 0.15}'
 If the floats do not add up to 1, divide all by the sum of the numbers and use this new list as the probabilities. Default is uniform probability over the 20 amino acids. 
@@ -55,7 +55,7 @@ If the floats do not add up to 1, divide all by the sum of the numbers and use t
 - `--preserve-ddg`: Use this flag to optimize ddg to be close to 0, corresponding with lower net change in folding stability, rather than strictly higher folding stability. 
 - `--outdir`: Directory for the final FASTA and CSV. Defaults to the current working directory. 
 - `--immdir`: Directory for intermediate JanusDDG files and score history; defaults to the current working directory.
-- `--job-name`: Adds a subdirectory and filename prefix for outputs.
+- `--job-name`: Adds a matching subdirectory and filename prefix to generated final, history, and JanusDDG files.
 - `--chain-id`: Structure chain to use, or `detect` to infer a single usable chain. Default if not provided is to detect the chain from the structure file. 
 - `--cpu-only`: Runs compatible model inference on CPU.
 - `--seed`: Seed for Python's evolutionary random operations. Default is 1. 
@@ -271,7 +271,7 @@ ID,Sequence,MTS
 variant_0,WILDTYPE,A76L-L90A
 ```
 
-Wild-type and mutant strings are supplied because JanusDDG evaluates ddG relative to the host sequence. The scorer creates `<job_name>_<identifier>_janusddg_input.csv` and `janusddg_output/` in `--immdir`, and returns `0.0` for a wild-type sequence.
+Wild-type and mutant strings are supplied because JanusDDG evaluates ddG relative to the host sequence. With `--job-name name`, the scorer creates `name_janusddg_input.csv`, `name_janusddg_output/`, and a result file named `Result_name_janusddg_input.csv` in `--immdir`. The history CSV is also prefixed with the job name, and the scorer returns `0.0` for a wild-type sequence.
 
 ### Device Selection
 
@@ -298,10 +298,10 @@ Wild-type and mutant strings are supplied because JanusDDG evaluates ddG relativ
 The FASTA file contains final candidate sequences in Pareto rank order. The CSV file contains:
 
 ```text
-ID,Pareto_Front,Sequence,DeepSolNet,ESM3,JanusDDG
+ID,Pareto_Front,Sequence,DeepSolNet_Solubility_Probability,ESM3_NLL,JanusDDG_DeltaDeltaG
 ```
 
-Where `Pareto_Front` is displayed as a 1-based human-readable front number, while the internal rank is 0-based.
+The score headers identify the values: DeepSolNet solubility probability, ESM3 negative log-likelihood, and JanusDDG predicted delta-delta-G. `Pareto_Front` is displayed as a 1-based human-readable front number, while the internal rank is 0-based.
 
 The FASTA and CSV both sort candidates by:
 
@@ -309,7 +309,7 @@ The FASTA and CSV both sort candidates by:
 2. Mutation count from the wild type.
 3. Candidate identifier.
 
-The final `Pareto_Front` column is also written to the CSV, but objective score values are retained only in the history CSV.
+The history CSV also stores all three scores. With `--job-name`, the history and JanusDDG input/result filenames include the job name as well as being placed under the job-name subdirectory.
 
 ## Important File and Directory Paths
 

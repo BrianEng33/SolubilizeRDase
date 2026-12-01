@@ -440,7 +440,16 @@ def write_outputs(
                 handle.write(item.sequence[start : start + 80] + "\n")
     with csv_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["ID", "Pareto_Front", "Sequence", "DeepSolNet", "ESM3", "JanusDDG"])
+        writer.writerow(
+            [
+                "ID",
+                "Pareto_Front",
+                "Sequence",
+                "DeepSolNet_Solubility_Probability",
+                "ESM3_NLL",
+                "JanusDDG_DeltaDeltaG",
+            ]
+        )
         for item in ordered:
             writer.writerow(
                 [
@@ -555,10 +564,11 @@ def main(argv: list[str] | None = None) -> int:
         outdir /= job_name
         immdir /= job_name
     safe_identifier = re.sub(r"[^A-Za-z0-9_.-]+", "_", identifier)
-    history_path = immdir / f"{safe_identifier}-history.csv"
+    history_prefix = f"{job_name}_" if job_name else ""
+    history_path = immdir / f"{history_prefix}{safe_identifier}-history.csv"
 
     scorers = ModelScorers(
-        structure_path, wildtype, args.chain_id, args.cpu_only, immdir
+        structure_path, wildtype, args.chain_id, args.cpu_only, immdir, job_name
     )
 
     def score_many(sequences: list[str]) -> dict[str, tuple[float, float, float]]:
