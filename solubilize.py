@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 import os
 import random
@@ -9,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -249,6 +251,7 @@ def run_optimization(
     seed: int = 0,
     population_cap: int = 150,
     elite_count: int = 100,
+    report_scorer_times: Callable[[str], None] | None = None,
 ) -> tuple[list[Candidate], dict[str, tuple[float, float, float]]]:
     rng = random.Random(seed)
     mutable_positions = [index for index in range(len(wildtype)) if index not in fixed_positions]
@@ -288,6 +291,8 @@ def run_optimization(
             f"Round {round_index + 1}/{rounds}: "
             f"scored {len(missing)} new sequences; population {len(population)}"
         )
+        if report_scorer_times is not None:
+            report_scorer_times(f"Round {round_index + 1}/{rounds}")
 
     return population, cache
 
@@ -370,18 +375,30 @@ class DeepSolNetScorer:
 
 
 class ESM3Scorer:
-    def __init__(self, structure_path: Path, wildtype: str, chain_id: str, device):
+    def __init__(
+        self,
+        structure_path: Path,
+        wildtype: str,
+        chain_id: str,
+        device,
+        batch_size: int = 32,
+    ):
         import torch
         import esm.pretrained as esm_pretrained
         import esm.utils.constants.esm3 as esm3_constants
-        from esm.models.esm3 import ESM3
+        from esm.models.esm3 import ESM3, _BatchedESMProteinTensor
         from esm.sdk.api import ESMProtein, LogitsConfig
         from huggingface_hub import snapshot_download
+
+        if batch_size < 1:
+            raise ValueError("ESM3 batch size must be at least 1.")
 
         self.torch = torch
         self.ESMProtein = ESMProtein
         self.LogitsConfig = LogitsConfig
+        self._BatchedESMProteinTensor = _BatchedESMProteinTensor
         self.wildtype = wildtype
+        self.batch_size = batch_size
         if device.type == "mps":
             device = torch.device("cpu")
         self.device = device
@@ -419,55 +436,139 @@ class ESM3Scorer:
             esm3_constants.data_root = original_constants_data_root
 
         structure_prompt = ESMProtein(sequence=wildtype, coordinates=self.coordinates)
-        encoded_structure = self.model.encode(structure_prompt)
-        secondary_logits = self.model.logits(
-            encoded_structure, LogitsConfig(secondary_structure=True)
-        ).logits.secondary_structure
-        secondary_tokens = secondary_logits[0].argmax(dim=-1)[1:-1]
-        self.secondary_structure = self.model.tokenizers.secondary_structure.decode(
-            secondary_tokens
-        )
-        if len(self.secondary_structure) != len(wildtype):
-            raise RuntimeError("ESM3 secondary-structure output has an unexpected length.")
+        with torch.inference_mode():
+            self.structure_template = self.model.encode(structure_prompt)
+            secondary_logits = self.model.logits(
+                self.structure_template, LogitsConfig(secondary_structure=True)
+            ).logits.secondary_structure
+            if secondary_logits is None:
+                raise RuntimeError("ESM3 did not return secondary-structure logits.")
+            secondary_tokens = secondary_logits[0].argmax(dim=-1)[1:-1]
+            self.secondary_structure = self.model.tokenizers.secondary_structure.decode(
+                secondary_tokens
+            )
+            if len(self.secondary_structure) != len(wildtype):
+                raise RuntimeError(
+                    "ESM3 secondary-structure output has an unexpected length."
+                )
+            encoded_secondary_structure = self.model.encode(
+                ESMProtein(secondary_structure=self.secondary_structure)
+            )
+            if encoded_secondary_structure.secondary_structure is None:
+                raise RuntimeError("ESM3 did not encode the secondary-structure track.")
+            if (
+                self.structure_template.structure is None
+                or self.structure_template.coordinates is None
+            ):
+                raise RuntimeError("ESM3 did not encode the supplied structure.")
+            self.structure_template.secondary_structure = (
+                encoded_secondary_structure.secondary_structure
+            )
 
     def score_many(self, sequences: list[str]) -> list[float]:
-        scores: list[float] = []
+        scores = [0.0] * len(sequences)
+        pending: list[tuple[int, str, list[int]]] = []
         tokenizers = self.model.tokenizers
-        with self.torch.inference_mode():
-            for sequence in sequences:
-                changed = [index for index, pair in enumerate(zip(self.wildtype, sequence)) if pair[0] != pair[1]]
-                if not changed:
-                    scores.append(0.0)
-                    continue
-                masked = list(sequence)
-                for index in changed:
-                    masked[index] = "_"
-                protein = self.ESMProtein(
-                    sequence="".join(masked),
-                    coordinates=self.coordinates,
-                    secondary_structure=self.secondary_structure,
+        for index, sequence in enumerate(sequences):
+            if len(sequence) != len(self.wildtype):
+                raise ValueError(
+                    "ESM3 candidates must have the same length as the wild-type sequence."
                 )
-                encoded = self.model.encode(protein)
-                output = self.model.logits(encoded, self.LogitsConfig(sequence=True))
-                log_probs = self.torch.log_softmax(output.logits.sequence[0], dim=-1)
-                score = 0.0
-                for index in changed:
-                    token = tokenizers.sequence.encode(
-                        sequence[index], add_special_tokens=False
-                    )[0]
-                    score -= float(log_probs[index + 1, token].cpu())
-                scores.append(score)
+            changed = [
+                position
+                for position, (wildtype_aa, candidate_aa) in enumerate(
+                    zip(self.wildtype, sequence)
+                )
+                if wildtype_aa != candidate_aa
+            ]
+            if changed:
+                pending.append((index, sequence, changed))
+
+        def expand_track(track, batch_size: int):
+            if track is None:
+                return None
+            return track.unsqueeze(0).expand((batch_size, *track.shape)).contiguous()
+
+        with self.torch.inference_mode():
+            for start in range(0, len(pending), self.batch_size):
+                chunk = pending[start : start + self.batch_size]
+                sequence_tensors = []
+                for _, sequence, changed in chunk:
+                    masked = list(sequence)
+                    for position in changed:
+                        masked[position] = "_"
+                    encoded_sequence = self.model.encode(
+                        self.ESMProtein(sequence="".join(masked))
+                    ).sequence
+                    if encoded_sequence is None:
+                        raise RuntimeError("ESM3 did not encode a candidate sequence.")
+                    sequence_tensors.append(encoded_sequence)
+
+                batch_count = len(chunk)
+                batch = self._BatchedESMProteinTensor(
+                    sequence=self.torch.stack(sequence_tensors),
+                    structure=expand_track(self.structure_template.structure, batch_count),
+                    secondary_structure=expand_track(
+                        self.structure_template.secondary_structure, batch_count
+                    ),
+                    coordinates=expand_track(self.structure_template.coordinates, batch_count),
+                )
+                output = self.model.logits(batch, self.LogitsConfig(sequence=True))
+                sequence_logits = output.logits.sequence
+                if sequence_logits is None:
+                    raise RuntimeError("ESM3 did not return sequence logits.")
+                if sequence_logits.shape[0] != batch_count:
+                    raise RuntimeError("ESM3 returned logits for an unexpected batch size.")
+                log_probs = self.torch.log_softmax(sequence_logits, dim=-1)
+                batch_scores = []
+                for batch_index, (_, sequence, changed) in enumerate(chunk):
+                    positions = self.torch.tensor(
+                        [position + 1 for position in changed],
+                        dtype=self.torch.long,
+                        device=self.device,
+                    )
+                    target_tokens = self.torch.tensor(
+                        [
+                            tokenizers.sequence.encode(
+                                sequence[position], add_special_tokens=False
+                            )[0]
+                            for position in changed
+                        ],
+                        dtype=self.torch.long,
+                        device=self.device,
+                    )
+                    batch_scores.append(
+                        -log_probs[batch_index, positions, target_tokens].sum()
+                    )
+                batch_values = self.torch.stack(batch_scores).cpu().tolist()
+                if len(batch_values) != batch_count:
+                    raise RuntimeError("ESM3 returned an unexpected number of scores.")
+                for (original_index, _, _), score in zip(chunk, batch_values, strict=True):
+                    scores[original_index] = float(score)
         return scores
 
 
 class JanusDDGScorer:
     def __init__(
-        self, wildtype: str, immdir: Path, cpu_only: bool = False, job_name: str = ""
+        self,
+        wildtype: str,
+        immdir: Path,
+        cpu_only: bool = False,
+        job_name: str = "",
+        embedding_batch_size: int = 8,
+        prediction_batch_size: int = 16,
     ):
+        if embedding_batch_size < 1:
+            raise ValueError("JanusDDG embedding batch size must be at least 1.")
+        if prediction_batch_size < 1:
+            raise ValueError("JanusDDG prediction batch size must be at least 1.")
         self.wildtype = wildtype
         self.immdir = immdir
         self.cpu_only = cpu_only
         self.job_name = job_name
+        self.embedding_batch_size = embedding_batch_size
+        self.prediction_batch_size = prediction_batch_size
+        self.phase_times = {"embedding_seconds": 0.0, "prediction_seconds": 0.0}
         self.source = MODEL_ROOT / "JanusDDG"
         if not (self.source / "models/JanusDDG_fine_tuned.pth").is_file():
             raise FileNotFoundError("JanusDDG checkpoint is missing under models/JanusDDG/models.")
@@ -502,6 +603,7 @@ class JanusDDGScorer:
             writer.writerows(indexed_rows)
         output_path = self.immdir / f"{prefix}janusddg_output"
         output_path.mkdir(parents=True, exist_ok=True)
+        embedding_cache_dir = self.immdir / f"{prefix}janusddg_esm2_wildtype_cache"
         env = dict(__import__("os").environ)
         env["PYTHONPATH"] = os.pathsep.join(
             [str(self.source / "vendor"), str(self.source / "src"), env.get("PYTHONPATH", "")]
@@ -510,16 +612,21 @@ class JanusDDGScorer:
         env["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
         script = "\n".join(
             [
-                "import esm, torch",
+                "import esm, inspect, json, torch, utils",
                 "from model import Cross_Attention_DDG, apply_masked_pooling, SinusoidalPositionalEncoding, TransformerRegression",
                 "from utils import load_model, process_and_predict, save_results",
+                "required_janus_parameters = {'embedding_batch_size', 'prediction_batch_size', 'wildtype_embedding_cache_dir', 'return_timings'}",
+                "missing_janus_parameters = required_janus_parameters.difference(inspect.signature(process_and_predict).parameters)",
+                "if missing_janus_parameters:",
+                "    raise RuntimeError(f'JanusDDG utility is outdated at {utils.__file__}; sync the updated models/JanusDDG/src/utils.py. Missing parameters: {sorted(missing_janus_parameters)}')",
                 f"device = torch.device('cpu' if {self.cpu_only!r} else ('cuda' if torch.cuda.is_available() else 'cpu'))",
                 "model_esm, alphabet = esm.pretrained.esm2_t33_650M_UR50D()",
                 "model_esm = model_esm.to(device).eval()",
                 "batch_converter = alphabet.get_batch_converter()",
                 "model = load_model('JanusDDG_fine_tuned.pth', device)",
-                f"predictions, _ = process_and_predict({str(input_path)!r}, model, model_esm, batch_converter, device)",
+                f"predictions, _, timings = process_and_predict({str(input_path)!r}, model, model_esm, batch_converter, device, embedding_batch_size={self.embedding_batch_size}, prediction_batch_size={self.prediction_batch_size}, wildtype_embedding_cache_dir={str(embedding_cache_dir)!r}, return_timings=True)",
                 f"save_results({str(input_path)!r}, predictions, results_dir={str(output_path)!r})",
+                "print('JANUSDDG_TIMINGS=' + json.dumps(timings), flush=True)",
             ]
         )
         completed = subprocess.run(
@@ -531,6 +638,21 @@ class JanusDDGScorer:
         )
         if completed.returncode:
             raise RuntimeError(f"JanusDDG inference failed:\n{completed.stderr[-4000:]}")
+        timing_prefix = "JANUSDDG_TIMINGS="
+        timing_lines = [
+            line[len(timing_prefix) :]
+            for line in completed.stdout.splitlines()
+            if line.startswith(timing_prefix)
+        ]
+        if len(timing_lines) != 1:
+            raise RuntimeError("JanusDDG did not report its embedding and prediction timings.")
+        timings = json.loads(timing_lines[0])
+        for key in self.phase_times:
+            seconds = float(timings[key])
+            if not math.isfinite(seconds) or seconds < 0:
+                raise RuntimeError(f"JanusDDG reported an invalid {key} timing.")
+            self.phase_times[key] += seconds
+
         result_path = output_path / f"Result_{input_path.name}"
         if not result_path.is_file():
             raise RuntimeError(f"JanusDDG did not create its expected output: {result_path}")
@@ -554,23 +676,67 @@ class ModelScorers:
         immdir: Path,
         job_name: str = "",
         janus_cpu_only: bool = False,
+        esm3_batch_size: int = 32,
+        janus_embedding_batch_size: int = 8,
+        janus_prediction_batch_size: int = 16,
     ):
+        if esm3_batch_size < 1:
+            raise ValueError("ESM3 batch size must be at least 1.")
         device = _device(cpu_only)
-        print(f"Loading local scorers on {device}...")
-        self.deepsol = DeepSolNetScorer(device)
-        self.esm3 = ESM3Scorer(structure, wildtype, chain_id, device)
-        self.janus = JanusDDGScorer(
-            wildtype, immdir, cpu_only or janus_cpu_only, job_name
+        print(
+            f"Loading local scorers on {device} "
+            f"(ESM3 batch size: {esm3_batch_size}, "
+            f"JanusDDG embedding batch size: {janus_embedding_batch_size}, "
+            f"JanusDDG prediction batch size: {janus_prediction_batch_size})..."
         )
+        self.deepsol = DeepSolNetScorer(device)
+        self.esm3 = ESM3Scorer(
+            structure, wildtype, chain_id, device, batch_size=esm3_batch_size
+        )
+        self.janus = JanusDDGScorer(
+            wildtype,
+            immdir,
+            cpu_only or janus_cpu_only,
+            job_name,
+            embedding_batch_size=janus_embedding_batch_size,
+            prediction_batch_size=janus_prediction_batch_size,
+        )
+        self.scorer_times = {"DeepSolNet": 0.0, "ESM3": 0.0, "JanusDDG": 0.0}
+
+    def _score_with_timer(
+        self,
+        name: str,
+        score: Callable[[list[str]], list[float]],
+        sequences: list[str],
+    ) -> list[float]:
+        started = time.perf_counter()
+        try:
+            return score(sequences)
+        finally:
+            self.scorer_times[name] += time.perf_counter() - started
 
     def score_many(self, wildtype: str, sequences: list[str]) -> dict[str, tuple[float, float, float]]:
-        soluble = self.deepsol.score_many(sequences)
-        esm_nll = self.esm3.score_many(sequences)
-        janus_ddg = self.janus.score_many(sequences)
+        soluble = self._score_with_timer("DeepSolNet", self.deepsol.score_many, sequences)
+        esm_nll = self._score_with_timer("ESM3", self.esm3.score_many, sequences)
+        janus_ddg = self._score_with_timer("JanusDDG", self.janus.score_many, sequences)
         return {
             sequence: (float(soluble[index]), float(esm_nll[index]), float(janus_ddg[index]))
             for index, sequence in enumerate(sequences)
         }
+
+    def report_timings(self, label: str) -> None:
+        timings = self.scorer_times
+        print(
+            f"Scorer times ({label}): "
+            f"DeepSolNet={timings['DeepSolNet']:.2f}s, "
+            f"ESM3={timings['ESM3']:.2f}s, "
+            f"JanusDDG={timings['JanusDDG']:.2f}s "
+            f"(embedding/prep={self.janus.phase_times['embedding_seconds']:.2f}s, "
+            f"prediction={self.janus.phase_times['prediction_seconds']:.2f}s)",
+            flush=True,
+        )
+        self.scorer_times = {"DeepSolNet": 0.0, "ESM3": 0.0, "JanusDDG": 0.0}
+        self.janus.phase_times = {"embedding_seconds": 0.0, "prediction_seconds": 0.0}
 
 
 def write_outputs(
@@ -623,6 +789,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run JanusDDG on CPU while other scorers use the automatically selected device",
     )
+    parser.add_argument(
+        "--esm3-batch-size",
+        type=int,
+        default=32,
+        help="Sequences per ESM3 forward pass; reduce if GPU memory is insufficient (default: 32)",
+    )
+    parser.add_argument(
+        "--janus-embedding-batch-size",
+        type=int,
+        default=8,
+        help="Sequences per JanusDDG ESM2 embedding pass (default: 8)",
+    )
+    parser.add_argument(
+        "--janus-prediction-batch-size",
+        type=int,
+        default=16,
+        help="Candidates per JanusDDG prediction batch (default: 16)",
+    )
     parser.add_argument("--seed", type=int, default=0, help="Random seed for evolutionary operators")
     return parser
 
@@ -631,6 +815,12 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.rounds < 1:
         raise SystemExit("--rounds must be at least 1.")
+    if args.esm3_batch_size < 1:
+        raise SystemExit("--esm3-batch-size must be at least 1.")
+    if args.janus_embedding_batch_size < 1:
+        raise SystemExit("--janus-embedding-batch-size must be at least 1.")
+    if args.janus_prediction_batch_size < 1:
+        raise SystemExit("--janus-prediction-batch-size must be at least 1.")
     if not args.structure.is_file():
         raise SystemExit(f"Structure file not found: {args.structure}")
     identifier, wildtype = parse_sequence(args.sequence)
@@ -652,6 +842,9 @@ def main(argv: list[str] | None = None) -> int:
         immdir,
         job_name,
         janus_cpu_only=args.janus_cpu_only,
+        esm3_batch_size=args.esm3_batch_size,
+        janus_embedding_batch_size=args.janus_embedding_batch_size,
+        janus_prediction_batch_size=args.janus_prediction_batch_size,
     )
 
     def score_many(sequences: list[str]) -> dict[str, tuple[float, float, float]]:
@@ -665,6 +858,7 @@ def main(argv: list[str] | None = None) -> int:
         score_many,
         history_path,
         seed=args.seed,
+        report_scorer_times=scorers.report_timings,
     )
     fasta_path, csv_path = write_outputs(
         identifier, wildtype, population, scores, outdir, job_name

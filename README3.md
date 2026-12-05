@@ -19,6 +19,8 @@ Provide exactly one of `--sequence` or `--sequences`, and always provide `--stru
 - **Per-residue mutation** independently considers each non-fixed position with probability `--mut-rate` (default `0.3`). `--prob-AA` accepts JSON amino-acid weights; values are normalized, and the current residue is excluded when selecting a replacement ([probability parsing](./v2solubilize.py#L122), [mutation](./v2solubilize.py#L249)).
 - During the configured `--rounds` (default `200`), survival keeps the best `--elite-pop` candidates and randomly samples up to `--nonbest-pop` others. These values set the population cap together ([survival selection](./v2solubilize.py#L274), [CLI defaults](./v2solubilize.py#L484)).
 - `--additional-rounds` adds a refinement phase. It uses the same Pareto and crowding ordering but disables random non-best survivor selection ([optimization loop](./v2solubilize.py#L305)).
+- The script prints separate DeepSolNet, ESM3, and JanusDDG scoring times for the initial population and each round. Timers reset after each report; cached sequences do not contribute.
+- JanusDDG reports its embedding/preprocessing and prediction times alongside its total time. The wild-type ESM2 embedding is cached between rounds, and both embedding and prediction are batched.
 
 ### Objectives
 
@@ -31,6 +33,10 @@ The final CSV includes `ID`, `Pareto_Front`, `Sequence`, `DeepSolNet_Solubility_
 The score history is read and written through the existing helpers from `solubilize.py`; uncached sequences are scored and added as the run proceeds ([history and scoring loop](./v2solubilize.py#L305)).
 
 Use `--janus-cpu-only` to run JanusDDG on CPU while DeepSolNet/ESMC and ESM3 use CUDA when available. The broader `--cpu-only` flag forces all scorers to CPU.
+
+ESM3 caches invariant structure tokens and scores candidates in batches of 32 by default; adjust `--esm3-batch-size` to fit the available memory. Coordinate-conditioned transformer computation still runs per batch.
+
+JanusDDG uses `--janus-embedding-batch-size` (default: 8) and `--janus-prediction-batch-size` (default: 16). Increase these gradually if memory permits.
 
 ## Libraries and Reuse
 

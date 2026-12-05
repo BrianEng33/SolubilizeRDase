@@ -317,6 +317,7 @@ def run_optimization(
     elite_count: int = 200,
     nonbest_count: int = 100,
     preserve_ddg: bool = False,
+    report_scorer_times: Callable[[str], None] | None = None,
 ) -> tuple[list[Candidate], dict[str, tuple[float, float, float]]]:
     rng = random.Random(seed)
     cache = _read_history(history_path)
@@ -355,6 +356,8 @@ def run_optimization(
         rng=rng,
     )
     _write_history(history_path, identifier, wildtype, cache)
+    if report_scorer_times is not None:
+        report_scorer_times("Initial population")
 
     total_rounds = rounds + additional_rounds
     for round_index in range(total_rounds):
@@ -405,6 +408,8 @@ def run_optimization(
             f"scored {missing_count} new sequences; "
             f"population {len(population)}"
         )
+        if report_scorer_times is not None:
+            report_scorer_times(f"Round {round_index + 1}/{total_rounds} ({phase})")
 
     return population, cache
 
@@ -523,6 +528,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run JanusDDG on CPU while other scorers use the automatically selected device",
     )
+    parser.add_argument(
+        "--esm3-batch-size",
+        type=int,
+        default=32,
+        help="Sequences per ESM3 forward pass; reduce if GPU memory is insufficient (default: 32)",
+    )
+    parser.add_argument(
+        "--janus-embedding-batch-size",
+        type=int,
+        default=8,
+        help="Sequences per JanusDDG ESM2 embedding pass (default: 8)",
+    )
+    parser.add_argument(
+        "--janus-prediction-batch-size",
+        type=int,
+        default=16,
+        help="Candidates per JanusDDG prediction batch (default: 16)",
+    )
     parser.add_argument("--seed", type=int, default=1, help="Random seed (default: 1)")
     return parser
 
@@ -531,6 +554,12 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.rounds < 1:
         raise SystemExit("--rounds must be at least 1.")
+    if args.esm3_batch_size < 1:
+        raise SystemExit("--esm3-batch-size must be at least 1.")
+    if args.janus_embedding_batch_size < 1:
+        raise SystemExit("--janus-embedding-batch-size must be at least 1.")
+    if args.janus_prediction_batch_size < 1:
+        raise SystemExit("--janus-prediction-batch-size must be at least 1.")
     if args.additional_rounds < 0:
         raise SystemExit("--additional-rounds cannot be negative.")
     if not 0 <= args.mut_rate <= 1:
@@ -579,6 +608,9 @@ def main(argv: list[str] | None = None) -> int:
         immdir,
         job_name,
         janus_cpu_only=args.janus_cpu_only,
+        esm3_batch_size=args.esm3_batch_size,
+        janus_embedding_batch_size=args.janus_embedding_batch_size,
+        janus_prediction_batch_size=args.janus_prediction_batch_size,
     )
 
     def score_many(sequences: list[str]) -> dict[str, tuple[float, float, float]]:
@@ -599,6 +631,7 @@ def main(argv: list[str] | None = None) -> int:
         elite_count=args.elite_pop,
         nonbest_count=args.nonbest_pop,
         preserve_ddg=args.preserve_ddg,
+        report_scorer_times=scorers.report_timings,
     )
     fasta_path, csv_path = write_outputs(
         identifier,

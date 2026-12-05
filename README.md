@@ -49,6 +49,9 @@ The structure may be a PDB or mmCIF file. Required and optional arguments are de
 - `--chain-id`: Structure chain to use, or `detect` to infer a single usable chain.
 - `--cpu-only`: Runs compatible model inference on CPU.
 - `--janus-cpu-only`: Runs only JanusDDG on CPU while DeepSolNet/ESMC and ESM3 use CUDA when available. `--cpu-only` still forces all scorers to CPU.
+- `--esm3-batch-size`: Sequences per ESM3 forward pass (default: 32). Increase gradually if memory permits; reduce if inference runs out of memory.
+- `--janus-embedding-batch-size`: Sequences per JanusDDG ESM2 embedding pass (default: 8).
+- `--janus-prediction-batch-size`: Candidates per JanusDDG prediction batch (default: 16).
 - `--seed`: Seed for Python's evolutionary random operations.
 
 For example:
@@ -207,6 +210,10 @@ The `elite_count=100` and `population_cap=150` arguments are defined in [`run_op
 8. Retains at most 150 sequences.
 9. Writes the updated history CSV and prints the round summary.
 
+At the end of each round, the script also prints elapsed scoring time for DeepSolNet, ESM3, and JanusDDG. JanusDDG additionally reports embedding/preprocessing and prediction time. Each timer accumulates only calls made since the previous round report; cached sequences are not timed.
+
+JanusDDG batches ESM2 embeddings and model predictions using the two Janus batch-size options above. Its wild-type ESM2 embedding is cached in the intermediate directory and reused across scoring rounds for the same sequence.
+
 The loop terminates after the configured number of rounds. It does not use a pymoo or separate convergence callback; round count is the stopping criterion.
 
 ## Model Scorers
@@ -233,7 +240,7 @@ The script raises an explicit error if the checkpoint is missing or still a Git 
 
 ### `ESM3Scorer`
 
-[`ESM3Scorer`](./solubilize.py#L372-L460) conditions ESM3 on the wild-type structure and predicted secondary structure.
+[`ESM3Scorer`](./solubilize.py#L376-L548) conditions ESM3 on the wild-type structure and predicted secondary structure. It caches invariant structure tokens and scores candidates in configurable batches using `--esm3-batch-size`; coordinate-conditioned transformer computation still runs per batch.
 
 - Loads PDB or mmCIF coordinates.
 - Verifies that the selected structure chain has the same residue count and sequence as the wild type.
