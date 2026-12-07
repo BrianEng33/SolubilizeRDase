@@ -331,15 +331,28 @@ def load_structure_protein(structure_path: Path, chain_id: str):
 
 
 class DeepSolNetScorer:
-    def __init__(self, device):
+    def __init__(
+        self,
+        device,
+        embedding_batch_size: int = 5,
+        prediction_batch_size: int = 5,
+    ):
         import torch
         from esm.models.esmc import ESMC
         from esm.sdk.api import ESMProtein, LogitsConfig
+        from esm.utils.sampling import _BatchedESMProteinTensor
 
+        if embedding_batch_size < 1:
+            raise ValueError("DeepSolNet embedding batch size must be at least 1.")
+        if prediction_batch_size < 1:
+            raise ValueError("DeepSolNet prediction batch size must be at least 1.")
         self.torch = torch
         self.ESMProtein = ESMProtein
         self.LogitsConfig = LogitsConfig
+        self._BatchedESMProteinTensor = _BatchedESMProteinTensor
         self.device = device
+        self.embedding_batch_size = embedding_batch_size
+        self.prediction_batch_size = prediction_batch_size
         root = MODEL_ROOT / "DeepSolNet"
         checkpoint = root / "data/models/solubility_model.pth"
         pointer = checkpoint.open("rb").read(64) if checkpoint.is_file() else b""
@@ -361,16 +374,64 @@ class DeepSolNetScorer:
         ).eval()
 
     def score_many(self, sequences: list[str]) -> list[float]:
-        predictions = []
+        if not sequences:
+            return []
+
+        indices_by_length: dict[int, list[int]] = {}
+        for index, sequence in enumerate(sequences):
+            indices_by_length.setdefault(len(sequence), []).append(index)
+
+        embeddings = {}
+        predictions = [0.0] * len(sequences)
         with self.torch.inference_mode():
-            for sequence in sequences:
-                protein = self.ESMProtein(sequence=sequence)
-                encoded = self.embedding_model.encode(protein)
-                result = self.embedding_model.logits(
-                    encoded, self.LogitsConfig(sequence=True, return_embeddings=True)
-                )
-                logits = self.classifier(result.embeddings.to(self.device).float())
-                predictions.append(float(self.torch.softmax(logits, dim=-1)[0, 1].cpu()))
+            for indices in indices_by_length.values():
+                for start in range(0, len(indices), self.embedding_batch_size):
+                    batch_indices = indices[start : start + self.embedding_batch_size]
+                    encoded_sequences = []
+                    for index in batch_indices:
+                        encoded = self.embedding_model.encode(
+                            self.ESMProtein(sequence=sequences[index])
+                        ).sequence
+                        if encoded is None:
+                            raise RuntimeError("ESMC did not encode a candidate sequence.")
+                        encoded_sequences.append(encoded)
+
+                    batch = self._BatchedESMProteinTensor(
+                        sequence=self.torch.stack(encoded_sequences)
+                    )
+                    result = self.embedding_model.logits(
+                        batch, self.LogitsConfig(sequence=True, return_embeddings=True)
+                    )
+                    batch_embeddings = result.embeddings
+                    if batch_embeddings is None:
+                        raise RuntimeError("ESMC did not return candidate embeddings.")
+                    if batch_embeddings.shape[0] != len(batch_indices):
+                        raise RuntimeError(
+                            "ESMC returned embeddings for an unexpected batch size."
+                        )
+                    for index, embedding in zip(
+                        batch_indices, batch_embeddings.unbind(0), strict=True
+                    ):
+                        embeddings[index] = embedding.cpu()
+
+            for indices in indices_by_length.values():
+                for start in range(0, len(indices), self.prediction_batch_size):
+                    batch_indices = indices[start : start + self.prediction_batch_size]
+                    batch_embeddings = self.torch.stack(
+                        [embeddings[index] for index in batch_indices]
+                    ).to(self.device).float()
+                    logits = self.classifier(batch_embeddings)
+                    if logits.shape[0] != len(batch_indices):
+                        raise RuntimeError(
+                            "DeepSolNet returned predictions for an unexpected batch size."
+                        )
+                    batch_predictions = self.torch.softmax(logits, dim=-1)[
+                        :, 1
+                    ].cpu().tolist()
+                    for index, prediction in zip(
+                        batch_indices, batch_predictions, strict=True
+                    ):
+                        predictions[index] = float(prediction)
         return predictions
 
 
@@ -679,17 +740,29 @@ class ModelScorers:
         esm3_batch_size: int = 32,
         janus_embedding_batch_size: int = 8,
         janus_prediction_batch_size: int = 16,
+        deepsol_embedding_batch_size: int = 5,
+        deepsol_prediction_batch_size: int = 5,
     ):
+        if deepsol_embedding_batch_size < 1:
+            raise ValueError("DeepSolNet embedding batch size must be at least 1.")
+        if deepsol_prediction_batch_size < 1:
+            raise ValueError("DeepSolNet prediction batch size must be at least 1.")
         if esm3_batch_size < 1:
             raise ValueError("ESM3 batch size must be at least 1.")
         device = _device(cpu_only)
         print(
             f"Loading local scorers on {device} "
-            f"(ESM3 batch size: {esm3_batch_size}, "
+            f"(DeepSolNet embedding batch size: {deepsol_embedding_batch_size}, "
+            f"DeepSolNet prediction batch size: {deepsol_prediction_batch_size}, "
+            f"ESM3 batch size: {esm3_batch_size}, "
             f"JanusDDG embedding batch size: {janus_embedding_batch_size}, "
             f"JanusDDG prediction batch size: {janus_prediction_batch_size})..."
         )
-        self.deepsol = DeepSolNetScorer(device)
+        self.deepsol = DeepSolNetScorer(
+            device,
+            embedding_batch_size=deepsol_embedding_batch_size,
+            prediction_batch_size=deepsol_prediction_batch_size,
+        )
         self.esm3 = ESM3Scorer(
             structure, wildtype, chain_id, device, batch_size=esm3_batch_size
         )
@@ -807,6 +880,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=16,
         help="Candidates per JanusDDG prediction batch (default: 16)",
     )
+    parser.add_argument(
+        "--deepsol-embedding-batch-size",
+        type=int,
+        default=5,
+        help="Sequences per DeepSolNet ESMC embedding pass (default: 5)",
+    )
+    parser.add_argument(
+        "--deepsol-prediction-batch-size",
+        type=int,
+        default=5,
+        help="Sequences per DeepSolNet classifier prediction batch (default: 5)",
+    )
     parser.add_argument("--seed", type=int, default=0, help="Random seed for evolutionary operators")
     return parser
 
@@ -821,6 +906,10 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--janus-embedding-batch-size must be at least 1.")
     if args.janus_prediction_batch_size < 1:
         raise SystemExit("--janus-prediction-batch-size must be at least 1.")
+    if args.deepsol_embedding_batch_size < 1:
+        raise SystemExit("--deepsol-embedding-batch-size must be at least 1.")
+    if args.deepsol_prediction_batch_size < 1:
+        raise SystemExit("--deepsol-prediction-batch-size must be at least 1.")
     if not args.structure.is_file():
         raise SystemExit(f"Structure file not found: {args.structure}")
     identifier, wildtype = parse_sequence(args.sequence)
@@ -845,6 +934,8 @@ def main(argv: list[str] | None = None) -> int:
         esm3_batch_size=args.esm3_batch_size,
         janus_embedding_batch_size=args.janus_embedding_batch_size,
         janus_prediction_batch_size=args.janus_prediction_batch_size,
+        deepsol_embedding_batch_size=args.deepsol_embedding_batch_size,
+        deepsol_prediction_batch_size=args.deepsol_prediction_batch_size,
     )
 
     def score_many(sequences: list[str]) -> dict[str, tuple[float, float, float]]:

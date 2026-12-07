@@ -52,6 +52,8 @@ The structure may be a PDB or mmCIF file. Required and optional arguments are de
 - `--esm3-batch-size`: Sequences per ESM3 forward pass (default: 32). Increase gradually if memory permits; reduce if inference runs out of memory.
 - `--janus-embedding-batch-size`: Sequences per JanusDDG ESM2 embedding pass (default: 8).
 - `--janus-prediction-batch-size`: Candidates per JanusDDG prediction batch (default: 16).
+- `--deepsol-embedding-batch-size`: Sequences per DeepSolNet ESMC embedding pass (default: 5).
+- `--deepsol-prediction-batch-size`: Sequences per DeepSolNet classifier prediction batch (default: 5).
 - `--seed`: Seed for Python's evolutionary random operations.
 
 For example:

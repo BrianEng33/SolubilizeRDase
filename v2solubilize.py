@@ -546,6 +546,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=16,
         help="Candidates per JanusDDG prediction batch (default: 16)",
     )
+    parser.add_argument(
+        "--deepsol-embedding-batch-size",
+        type=int,
+        default=5,
+        help="Sequences per DeepSolNet ESMC embedding pass (default: 5)",
+    )
+    parser.add_argument(
+        "--deepsol-prediction-batch-size",
+        type=int,
+        default=5,
+        help="Sequences per DeepSolNet classifier prediction batch (default: 5)",
+    )
     parser.add_argument("--seed", type=int, default=1, help="Random seed (default: 1)")
     return parser
 
@@ -560,6 +572,10 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--janus-embedding-batch-size must be at least 1.")
     if args.janus_prediction_batch_size < 1:
         raise SystemExit("--janus-prediction-batch-size must be at least 1.")
+    if args.deepsol_embedding_batch_size < 1:
+        raise SystemExit("--deepsol-embedding-batch-size must be at least 1.")
+    if args.deepsol_prediction_batch_size < 1:
+        raise SystemExit("--deepsol-prediction-batch-size must be at least 1.")
     if args.additional_rounds < 0:
         raise SystemExit("--additional-rounds cannot be negative.")
     if not 0 <= args.mut_rate <= 1:
@@ -611,6 +627,8 @@ def main(argv: list[str] | None = None) -> int:
         esm3_batch_size=args.esm3_batch_size,
         janus_embedding_batch_size=args.janus_embedding_batch_size,
         janus_prediction_batch_size=args.janus_prediction_batch_size,
+        deepsol_embedding_batch_size=args.deepsol_embedding_batch_size,
+        deepsol_prediction_batch_size=args.deepsol_prediction_batch_size,
     )
 
     def score_many(sequences: list[str]) -> dict[str, tuple[float, float, float]]:

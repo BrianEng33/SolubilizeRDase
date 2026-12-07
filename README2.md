@@ -62,6 +62,8 @@ If the floats do not add up to 1, divide all by the sum of the numbers and use t
 - `--esm3-batch-size`: Sequences per ESM3 forward pass (default: 32). Increase gradually if memory permits; reduce if inference runs out of memory.
 - `--janus-embedding-batch-size`: Sequences per JanusDDG ESM2 embedding pass (default: 8).
 - `--janus-prediction-batch-size`: Candidates per JanusDDG prediction batch (default: 16).
+- `--deepsol-embedding-batch-size`: Sequences per DeepSolNet ESMC embedding pass (default: 5).
+- `--deepsol-prediction-batch-size`: Sequences per DeepSolNet classifier prediction batch (default: 5).
 - `--seed`: Seed for Python's evolutionary random operations. Default is 1. 
 
 For example:

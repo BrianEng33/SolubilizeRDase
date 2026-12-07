@@ -38,6 +38,8 @@ ESM3 caches invariant structure tokens and scores candidates in batches of 32 by
 
 JanusDDG uses `--janus-embedding-batch-size` (default: 8) and `--janus-prediction-batch-size` (default: 16). Increase these gradually if memory permits.
 
+DeepSolNet uses `--deepsol-embedding-batch-size` (default: 5) for ESMC embedding inference and `--deepsol-prediction-batch-size` (default: 5) for its classifier. These independent batch sizes can be increased gradually if GPU memory permits.
+
 ## Libraries and Reuse
 
 - **Python standard library**: `argparse` defines the CLI; `csv` handles final output; `json` parses amino-acid weights; `random` drives seeded selection and variation; `math` validates and transforms values; and `re`, `dataclasses`, `pathlib`, and `typing` support parsing and data structures ([imports](./v2solubilize.py#L3)).
