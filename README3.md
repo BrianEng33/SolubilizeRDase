@@ -10,7 +10,7 @@ Provide exactly one of `--sequence` or `--sequences`, and always provide `--stru
 
 - `--sequence` accepts `ID:SEQUENCE`, `ID SEQUENCE`, inline FASTA, or a FASTA file containing one record ([single-sequence parsing](./v2solubilize.py#L93)).
 - `--sequences` accepts a FASTA file. Its first record is the wild type; later records seed the initial population ([FASTA parsing](./v2solubilize.py#L51), [initial population setup](./v2solubilize.py#L537)).
-- Sequences must contain only the 20 standard amino acids and be longer than three residues. Starting sequences must match the wild type in length and at all fixed positions ([sequence validation](./v2solubilize.py#L36), [input checks](./v2solubilize.py#L541)).
+- Sequences must contain only the 20 standard amino acids and be longer than three residues. Starting sequences must match the wild type in length. The initial seeds are scored as supplied. During the first round, crossover can pass their fixed-site identities to offspring while mutation still skips fixed positions. After first-round mutation, fixed positions are restored across parents and offspring, and resulting duplicates are removed before scoring. Later rounds retain the fixed-residue invariant.
 
 ### Evolution and Diversity
 
@@ -28,7 +28,7 @@ All objectives are represented in minimization form: solubility probability is n
 
 ### Outputs
 
-The final CSV includes `ID`, `Pareto_Front`, `Sequence`, `DeepSolNet_Solubility_Probability`, `ESM3_NLL`, and `JanusDDG_DeltaDeltaG`; the score names describe each value, and the front number is one-based. A matching FASTA is also written ([output writer](./v2solubilize.py#L412)). With `--job-name`, final outputs, history, and JanusDDG input/result files include the job name in their filenames and are placed under a matching subdirectory ([output path setup](./v2solubilize.py#L551)).
+The final CSV includes `ID`, `Pareto_Front`, `Sequence`, `DeepSolNet_Solubility_Probability`, `ESM3_NLL`, `ESM3_NLL_Per_Residue`, and `JanusDDG_DeltaDeltaG`; the front number is one-based. `ESM3_NLL_Per_Residue` is a JSON list of mutated-position contributions, each with a one-based `position`, a `mutation` label, and its `nll`. These contributions sum to `ESM3_NLL`; unchanged positions are omitted. A matching FASTA is also written ([output writer](./v2solubilize.py#L453)). With `--job-name`, final outputs, history, and JanusDDG input/result files include the job name in their filenames and are placed under a matching subdirectory ([output path setup](./v2solubilize.py#L677)).
 
 The score history is read and written through the existing helpers from `solubilize.py`; uncached sequences are scored and added as the run proceeds ([history and scoring loop](./v2solubilize.py#L305)).
 

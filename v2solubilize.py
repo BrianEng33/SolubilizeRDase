@@ -33,6 +33,28 @@ class Candidate:
     identifier: str
 
 
+def _restore_and_deduplicate_population(
+    candidates: Iterable[Candidate],
+    identifier: str,
+    wildtype: str,
+    fixed_positions: set[int],
+) -> dict[str, Candidate]:
+    restored: dict[str, Candidate] = {}
+    for candidate in candidates:
+        sequence = list(candidate.sequence)
+        for position in fixed_positions:
+            sequence[position] = wildtype[position]
+        restored_sequence = "".join(sequence)
+        restored.setdefault(
+            restored_sequence,
+            Candidate(
+                restored_sequence,
+                candidate_id(identifier, wildtype, restored_sequence),
+            ),
+        )
+    return restored
+
+
 def _validate_sequence(sequence: str, identifier: str) -> str:
     sequence = re.sub(r"\s+", "", sequence).upper()
     if not sequence:
@@ -221,6 +243,7 @@ def _crossover(
     fixed_positions: set[int],
     identifier: str,
     rng: random.Random,
+    restore_fixed_positions: bool = True,
 ) -> tuple[Candidate, Candidate]:
     length = len(wildtype)
     if length < 4:
@@ -234,9 +257,10 @@ def _crossover(
     second_child = list(second.sequence)
     first_child[left:right] = second.sequence[left:right]
     second_child[left:right] = first.sequence[left:right]
-    for position in fixed_positions:
-        first_child[position] = wildtype[position]
-        second_child[position] = wildtype[position]
+    if restore_fixed_positions:
+        for position in fixed_positions:
+            first_child[position] = wildtype[position]
+            second_child[position] = wildtype[position]
 
     first_sequence = "".join(first_child)
     second_sequence = "".join(second_child)
@@ -323,6 +347,8 @@ def run_optimization(
     cache = _read_history(history_path)
     unique_initial: dict[str, Candidate] = {}
     for sequence in initial_sequences:
+        if len(sequence) != len(wildtype):
+            raise ValueError("All starting sequences must have the same length as the wild type.")
         unique_initial.setdefault(
             sequence, Candidate(sequence, candidate_id(identifier, wildtype, sequence))
         )
@@ -368,7 +394,13 @@ def run_optimization(
             first = _tournament(population, ranks, crowding, rng)
             second = _tournament(population, ranks, crowding, rng)
             children = _crossover(
-                first, second, wildtype, fixed_positions, identifier, rng
+                first,
+                second,
+                wildtype,
+                fixed_positions,
+                identifier,
+                rng,
+                restore_fixed_positions=round_index > 0,
             )
             for child in children:
                 if offspring_count >= len(population):
@@ -387,8 +419,12 @@ def run_optimization(
 
         combined = {item.sequence: item for item in population}
         combined.update(offspring_by_sequence)
-        missing_count = sum(sequence not in cache for sequence in offspring_by_sequence)
-        score_missing(list(offspring_by_sequence))
+        if round_index == 0:
+            combined = _restore_and_deduplicate_population(
+                combined.values(), identifier, wildtype, fixed_positions
+            )
+        missing_count = sum(sequence not in cache for sequence in combined)
+        score_missing(list(combined))
 
         refinement = round_index >= rounds
         population = _survivors(
@@ -421,6 +457,7 @@ def write_outputs(
     scores: dict[str, tuple[float, float, float]],
     outdir: Path,
     job_name: str,
+    esm3_per_residue_scores: dict[str, dict[int, float]],
     preserve_ddg: bool = False,
 ) -> tuple[Path, Path]:
     ranks, _crowding = pareto_ranks_and_crowding(population, scores, preserve_ddg)
@@ -451,16 +488,51 @@ def write_outputs(
                 "Sequence",
                 "DeepSolNet_Solubility_Probability",
                 "ESM3_NLL",
+                "ESM3_NLL_Per_Residue",
                 "JanusDDG_DeltaDeltaG",
             ]
         )
         for item in ordered:
+            residue_scores = esm3_per_residue_scores.get(item.sequence)
+            if residue_scores is None:
+                raise RuntimeError(
+                    f"Per-residue ESM3 NLL scores are missing for {item.sequence}."
+                )
+            expected_positions = {
+                position + 1
+                for position, (wildtype_aa, candidate_aa) in enumerate(
+                    zip(wildtype, item.sequence, strict=True)
+                )
+                if wildtype_aa != candidate_aa
+            }
+            if set(residue_scores) != expected_positions:
+                raise RuntimeError(
+                    f"Per-residue ESM3 NLL positions do not match mutations for {item.sequence}."
+                )
+            residue_score_json = json.dumps(
+                [
+                    {
+                        "position": position,
+                        "mutation": (
+                            f"{wildtype[position - 1]}{position}"
+                            f"{item.sequence[position - 1]}"
+                        ),
+                        "nll": nll,
+                    }
+                    for position, nll in sorted(residue_scores.items())
+                ],
+                separators=(",", ":"),
+            )
+            soluble_probability, esm3_nll, janus_ddg = scores[item.sequence]
             writer.writerow(
                 [
                     item.identifier,
                     ranks[item.sequence] + 1,
                     item.sequence,
-                    *scores[item.sequence],
+                    soluble_probability,
+                    esm3_nll,
+                    residue_score_json,
+                    janus_ddg,
                 ]
             )
     return fasta_path, csv_path
@@ -601,10 +673,6 @@ def main(argv: list[str] | None = None) -> int:
     for sequence in initial_sequences:
         if len(sequence) != len(wildtype):
             raise ValueError("All starting sequences must have the same length as the wild type.")
-        if any(sequence[position] != wildtype[position] for position in fixed_positions):
-            raise ValueError(
-                "Starting sequences must match the wild type at every --fixed-residues position."
-            )
 
     job_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", args.job_name.strip())
     outdir = args.outdir.expanduser()
@@ -651,6 +719,23 @@ def main(argv: list[str] | None = None) -> int:
         preserve_ddg=args.preserve_ddg,
         report_scorer_times=scorers.report_timings,
     )
+    final_sequences = [item.sequence for item in population]
+    print("Computing per-residue ESM3 NLL for the final population...", flush=True)
+    final_esm3_scores, final_residue_scores = (
+        scorers.esm3.score_many_with_residue_scores(final_sequences)
+    )
+    for sequence, recomputed_score in zip(
+        final_sequences, final_esm3_scores, strict=True
+    ):
+        cached_score = scores[sequence][1]
+        if not math.isclose(recomputed_score, cached_score, rel_tol=1e-5, abs_tol=1e-4):
+            raise RuntimeError(
+                f"Recomputed ESM3 NLL for {sequence} does not match the cached score. "
+                "Use a fresh history file if model or scoring settings changed."
+            )
+    esm3_per_residue_scores = dict(
+        zip(final_sequences, final_residue_scores, strict=True)
+    )
     fasta_path, csv_path = write_outputs(
         identifier,
         wildtype,
@@ -659,6 +744,7 @@ def main(argv: list[str] | None = None) -> int:
         outdir,
         job_name,
         preserve_ddg=args.preserve_ddg,
+        esm3_per_residue_scores=esm3_per_residue_scores,
     )
     print(f"Wrote {fasta_path}")
     print(f"Wrote {csv_path}")

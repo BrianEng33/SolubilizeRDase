@@ -527,7 +527,18 @@ class ESM3Scorer:
             )
 
     def score_many(self, sequences: list[str]) -> list[float]:
+        return self._score_many(sequences, include_residue_scores=False)[0]
+
+    def score_many_with_residue_scores(
+        self, sequences: list[str]
+    ) -> tuple[list[float], list[dict[int, float]]]:
+        return self._score_many(sequences, include_residue_scores=True)
+
+    def _score_many(
+        self, sequences: list[str], include_residue_scores: bool
+    ) -> tuple[list[float], list[dict[int, float]]]:
         scores = [0.0] * len(sequences)
+        residue_scores: list[dict[int, float]] = [{} for _ in sequences]
         pending: list[tuple[int, str, list[int]]] = []
         tokenizers = self.model.tokenizers
         for index, sequence in enumerate(sequences):
@@ -582,6 +593,7 @@ class ESM3Scorer:
                     raise RuntimeError("ESM3 returned logits for an unexpected batch size.")
                 log_probs = self.torch.log_softmax(sequence_logits, dim=-1)
                 batch_scores = []
+                batch_residue_scores = []
                 for batch_index, (_, sequence, changed) in enumerate(chunk):
                     positions = self.torch.tensor(
                         [position + 1 for position in changed],
@@ -598,15 +610,41 @@ class ESM3Scorer:
                         dtype=self.torch.long,
                         device=self.device,
                     )
-                    batch_scores.append(
-                        -log_probs[batch_index, positions, target_tokens].sum()
-                    )
+                    residue_nlls = -log_probs[batch_index, positions, target_tokens]
+                    batch_scores.append(residue_nlls.sum())
+                    if include_residue_scores:
+                        batch_residue_scores.append(residue_nlls)
                 batch_values = self.torch.stack(batch_scores).cpu().tolist()
                 if len(batch_values) != batch_count:
                     raise RuntimeError("ESM3 returned an unexpected number of scores.")
-                for (original_index, _, _), score in zip(chunk, batch_values, strict=True):
+                if include_residue_scores:
+                    flat_residue_values = self.torch.cat(batch_residue_scores).cpu().tolist()
+                    if len(flat_residue_values) != sum(
+                        len(changed) for _, _, changed in chunk
+                    ):
+                        raise RuntimeError(
+                            "ESM3 returned an unexpected number of per-residue scores."
+                        )
+                else:
+                    flat_residue_values = []
+
+                residue_offset = 0
+                for (original_index, _, changed), score in zip(
+                    chunk, batch_values, strict=True
+                ):
                     scores[original_index] = float(score)
-        return scores
+                    if include_residue_scores:
+                        residue_values = flat_residue_values[
+                            residue_offset : residue_offset + len(changed)
+                        ]
+                        residue_scores[original_index] = {
+                            position + 1: float(value)
+                            for position, value in zip(
+                                changed, residue_values, strict=True
+                            )
+                        }
+                        residue_offset += len(changed)
+        return scores, residue_scores
 
 
 class JanusDDGScorer:
