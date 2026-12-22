@@ -1,0 +1,34 @@
+# Della runtime dependencies for solubilize.py, v2solubilize.py, and DeepSolNet.
+# We do conda create -n soluble_env "python>=3.12,<3.15"
+# Then conda activate soluble_env
+# Then:
+# python -m pip install -r della_req.txt 
+
+# Supported Python: >=3.12,<3.15; use Python 3.14 on Della.
+# ESM 3.4.1 requires PyTorch 2.11.x, which is not available for Python 3.15.
+# On Linux x86_64, it also installs CUDA 13 CUE kernels; confirm Della's
+# CUDA stack is compatible. Activate the Conda environment and use
+# `python -m pip install -r della_req.txt`.
+# The default Della package index in the reported error stops at torch 2.8;
+# include PyPI so pip can resolve ESM's required torch 2.11.x.
+--extra-index-url https://pypi.org/simple
+
+torch>=2.11.0,<2.12.0
+esm==3.4.1.post1
+
+pymoo>=0.6.1
+huggingface-hub>=0.34.0
+biotite>=1.0.0,<2.0.0
+scipy>=1.15.0
+numpy>=1.26.0
+
+pandas>=1.3.0
+scikit-learn>=1.0.0
+tqdm>=4.64.0
+biopython>=1.79
+
+matplotlib>=3.0.0
+plotly>=5.0.0
+
+# JanusDDG uses its vendored fair-esm under models/JanusDDG/vendor.
+# Git LFS is separately required to fetch model weight files.

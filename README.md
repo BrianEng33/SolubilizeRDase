@@ -4,8 +4,6 @@ SolubilizeRDase performs local, structure-guided protein sequence optimization. 
 
 Main implementation is in [`solubilize.py`](./solubilize.py). It uses pymoo only for non-dominated sorting and crowding-distance-based Pareto ranking. It does not currently use pymoo's `Problem`, `NSGAII`, or `minimize` interfaces; crossover, mutation, tournament selection, population survival, caching, and the round loop are implemented directly in this script.
 
-I believe these line numbers are correct...
-
 ## Objectives
 
 For each candidate sequence, the script computes:
@@ -16,11 +14,18 @@ For each candidate sequence, the script computes:
 
 The objective tuple is converted to minimization form in [`objective_tuple`](./solubilize.py#L103-L106):
 
+(I believe these line numbers are correct...)
+
 ```python
 (-soluble_probability, esm_nll, -janus_ddg)
 ```
 
 This means minimizing DeepSolNet's negated probability favors high solubility, minimizing ESM3 NLL favors residues well supported by the structure-conditioned model, and minimizing negated JanusDDG favors high predicted ddG.
+
+## Environment Setup
+
+requirements.txt and della_req.txt files are provided that should allow for environment recreation needed to run the main v2solubilize.py script.  
+
 
 ## Command-Line Usage
 
@@ -44,6 +49,7 @@ Pass arguments as flags. Sequence and structure are required, defaults exist for
 - `--sequence`: Required: Wild-type protein identifier and sequence, or path to a single-record FASTA file.
 - `--sequences`: Required*: If sequence is not provided, sequences points to a FASTA file of protein sequences in which the very first sequence is the wild-type protein, and all following sequences are used as a starting population of solutions. 
   - *Either the sequence or sequences flag must be provided, but not both.
+  - For this, we made a generate-variants.py script. 
 - `--structure`: Required: Wild-type PDB or mmCIF structure. Only one chain is considered to be the sequence and structural ensembles are currently not supported, but this may be added later. 
 - `--mut-rate`: Mutation rate is a float between 0 and 1 inclusive, that is the probability a given residue of a protein sequence will get mutated during the mutation phase. Since every residue of a sequence is considered, this decimal should also be roughly the fraction of residues that end up being mutated in a length 100 protein. If not provided, default is 0.3. 
 - `--prob-AA`: Set universal probabilities of mutating to a certain amino acid. Format is a JSON string of amino-acid and prob pairs, like so: 
@@ -85,6 +91,16 @@ python solubilize.py inputs/protein.fasta inputs/protein.cif \
 ```
 
 With `--job-name example_run`, both `--outdir` and `--immdir` receive an `example_run` subdirectory. This lets outdir and immdir be reused across multiple jobs.
+
+Also consider using generate-variants.py to generate a starting population of randomly mutated sequences that share some minimum level of sequence similarity with the wildtype input (configurable). Usage:
+
+```python
+python generate-variants.py \
+--id=A6RdhA-batchvars8 \
+--sequence=HELLOWORLD \
+--count 199 \
+--min-similarity 0.3 \
+```
 
 ## Implementation Overview
 
