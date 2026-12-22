@@ -26,6 +26,14 @@ This means minimizing DeepSolNet's negated probability favors high solubility, m
 
 requirements.txt and della_req.txt files are provided that should allow for environment recreation needed to run the main v2solubilize.py script.  
 
+Download the large scorer weights after installing the Python dependencies:
+
+```bash
+python download_models.py
+```
+
+The script skips files that are already present. It uses Git LFS for the DeepSolNet classifier, the Hugging Face cache for ESMC, the same Hugging Face snapshot download used by the ESM3 scorer, and the JanusDDG/Fair-ESM model URLs used by its scorer. Install Git LFS and initialize the `models/DeepSolNet` submodule before running it. The initial download requires several gigabytes of free disk space.
+
 
 ## Command-Line Usage
 
