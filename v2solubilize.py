@@ -24,6 +24,7 @@ from solubilize import (
     _write_history,
     candidate_id,
     parse_fixed_residues,
+    parse_seed,
 )
 
 
@@ -630,12 +631,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=5,
         help="Sequences per DeepSolNet classifier prediction batch (default: 5)",
     )
-    parser.add_argument("--seed", type=int, default=1, help="Random seed (default: 1)")
+    parser.add_argument(
+        "--seed",
+        type=parse_seed,
+        default=1,
+        help="Integer seed or 'random' (default: 1)",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    print(f"Using evolutionary seed: {args.seed}", flush=True)
     if args.rounds < 1:
         raise SystemExit("--rounds must be at least 1.")
     if args.esm3_batch_size < 1:

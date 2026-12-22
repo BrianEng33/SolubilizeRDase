@@ -54,7 +54,7 @@ The structure may be a PDB or mmCIF file. Required and optional arguments are de
 - `--janus-prediction-batch-size`: Candidates per JanusDDG prediction batch (default: 16).
 - `--deepsol-embedding-batch-size`: Sequences per DeepSolNet ESMC embedding pass (default: 5).
 - `--deepsol-prediction-batch-size`: Sequences per DeepSolNet classifier prediction batch (default: 5).
-- `--seed`: Seed for Python's evolutionary random operations.
+- `--seed`: Integer seed for Python's evolutionary random operations, or `random` to choose and print a fresh seed at startup.
 
 For example:
 

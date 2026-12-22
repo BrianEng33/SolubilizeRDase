@@ -28,6 +28,17 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 MODEL_ROOT = PROJECT_ROOT / "models"
 
 
+def parse_seed(value: str) -> int:
+    if value.lower() == "random":
+        return random.SystemRandom().getrandbits(64)
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "seed must be an integer or 'random'"
+        ) from exc
+
+
 @dataclass(frozen=True)
 class Candidate:
     sequence: str
@@ -930,12 +941,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=5,
         help="Sequences per DeepSolNet classifier prediction batch (default: 5)",
     )
-    parser.add_argument("--seed", type=int, default=0, help="Random seed for evolutionary operators")
+    parser.add_argument(
+        "--seed",
+        type=parse_seed,
+        default=0,
+        help="Integer seed or 'random' for evolutionary operators (default: 0)",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    print(f"Using evolutionary seed: {args.seed}", flush=True)
     if args.rounds < 1:
         raise SystemExit("--rounds must be at least 1.")
     if args.esm3_batch_size < 1:
