@@ -358,3 +358,10 @@ The history CSV also stores all three scores. With `--job-name`, the history and
 - [`intermediates/`](./intermediates): Suggested location for JanusDDG and history files.
 
 All scoring is performed locally. Sequence and model data are not sent to a remote server. GPU acceleration is used for compatible models when CUDA is available unless `--cpu-only` is set.
+
+
+## Acknowledgements
+
+This project was completed under the advising of Dr. Singh and Dr. Atkinson. Thank you to Dr. Singh for pointing out that improving folding stability is not always going to make the protein more functional (this led to implementing a feature where you try to keep the Janus_ddg score as close to 0 as possible, rather than strictly increase it or decrease its negation).
+
+Research computing acknowledgement: the code in this repository was able to run efficiently due to Princeton University’s Research Computing resources.
